@@ -1,0 +1,1070 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AIDM - Discovery Agent</title>
+<style>
+  :root {
+    --bg:#f5f6f8; --surface:#fff; --ink:#0f1b2d; --muted:#5b687a; --line:#dde2ea; --accent:#2a56e0; --accent-ink:#fff;
+    --soft:#eaeffd; --ok:#17835c; --err:#b3322f; --flash:#fff4c2; --head:#0e1b2e; color-scheme:light;
+    --sat:env(safe-area-inset-top,0px); --sab:env(safe-area-inset-bottom,0px);
+    --sal:env(safe-area-inset-left,0px); --sar:env(safe-area-inset-right,0px);
+    --pad:clamp(12px,3vw,24px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0a111b; --surface:#111b29; --ink:#e7edf6; --muted:#93a1b5; --line:#233145; --accent:#7391ff; --accent-ink:#0a1020;
+      --soft:#1a2747; --ok:#4cc29a; --err:#ff9a98; --flash:#3a3414; --head:#070d16; color-scheme:dark; }
+  }
+  * { box-sizing:border-box; }
+  html { height:100%; -webkit-text-size-adjust:100%; }
+  body { margin:0; height:100%; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--ink);
+    font:15px/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; overflow-x:hidden; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  button { font:inherit; cursor:pointer; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:var(--ink); padding:8px 14px; touch-action:manipulation; }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); font-weight:600; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+
+  .top { background:var(--head); color:#fff; min-height:56px; padding:var(--sat) calc(var(--pad) + var(--sar)) 0 calc(var(--pad) + var(--sal));
+    display:flex; align-items:center; justify-content:space-between; gap:10px; flex:none; }
+  .brand { display:flex; align-items:center; gap:12px; min-width:0; }
+  .mark { width:28px; height:28px; border-radius:7px; background:var(--accent); color:var(--accent-ink); display:grid; place-items:center; font-weight:800; font-size:.9rem; }
+  .brand b { font-size:1.05rem; letter-spacing:-.01em; }
+  .brand i { width:1px; height:18px; background:rgba(255,255,255,.25); flex:none; }
+  .brand span { color:#b9c5d8; font-size:.92rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .top .right { display:flex; align-items:center; gap:10px; flex:none; }
+  .brand { flex:0 1 auto; }
+  .chip { font-size:.8rem; color:#c8d2e3; border:1px solid rgba(255,255,255,.25); border-radius:99px; padding:2px 10px; white-space:nowrap; }
+  .top button { background:transparent; color:#fff; border-color:rgba(255,255,255,.3); white-space:nowrap; }
+  .top button:hover:not(:disabled) { border-color:#fff; }
+  #ficha { display:none; }
+
+  .wrap { flex:1; min-height:0; width:100%; max-width:1240px; margin:0 auto; padding:var(--pad) calc(var(--pad) + var(--sar)) calc(var(--pad) + var(--sab)) calc(var(--pad) + var(--sal)); display:flex; }
+  .grid { flex:1; min-height:0; min-width:0; display:grid; grid-template-columns:minmax(0,1fr) clamp(280px,28vw,340px); gap:20px; }
+  .card { background:var(--surface); border:1px solid var(--line); border-radius:10px; }
+  .chat { display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden; position:relative; }
+  #chat { flex:1; overflow-y:auto; overscroll-behavior:contain; padding:clamp(16px,4vw,28px) clamp(14px,4vw,28px) 12px; scroll-behavior:smooth; }
+  .msg { max-width:680px; margin:0 auto 22px; }
+  .msg .who { font-size:.82rem; font-weight:700; color:var(--accent); margin-bottom:2px; }
+  .msg .txt { white-space:pre-wrap; overflow-wrap:anywhere; }
+  .msg.user .who { color:var(--muted); }
+  .msg.user .txt { background:var(--soft); border-radius:8px; padding:10px 14px; }
+  .msg.error .who, .msg.error .txt { color:var(--err); }
+  .msg.error .txt { border-left:3px solid var(--err); padding-left:12px; }
+  .busy { height:3px; background:transparent; overflow:hidden; }
+  .busy.on { background:var(--line); }
+  .busy.on::after { content:""; display:block; width:30%; height:100%; background:var(--accent); animation:slide 1.3s ease-in-out infinite; }
+  .busy.on.det::after { animation:none; margin-left:0; width:var(--p,0%); transition:width .4s; }
+  .msg.aviso .who { color:var(--muted); }
+  .msg.aviso .txt { border-left:3px solid var(--accent); padding-left:12px; color:var(--muted); }
+  @keyframes slide { from { margin-left:-30%; } to { margin-left:100%; } }
+  .stat { min-height:26px; padding:4px clamp(14px,4vw,28px) 0; max-width:736px; width:100%; margin:0 auto; color:var(--muted); font-size:.85rem; font-variant-numeric:tabular-nums; }
+  form { padding:6px clamp(14px,4vw,28px) clamp(12px,3vw,18px); max-width:736px; width:100%; margin:0 auto; }
+  .box { display:flex; align-items:flex-end; gap:10px; border:1px solid var(--line); border-radius:10px; background:var(--bg); padding:8px 8px 8px 14px; }
+  .box:focus-within { border-color:var(--accent); }
+  textarea:focus-visible { outline:0; }
+  textarea { flex:1; min-width:0; resize:none; max-height:140px; font:inherit; color:var(--ink); background:transparent; border:0; outline:0; padding:6px 0; }
+  .hint { margin:6px 2px 0; font-size:.78rem; color:var(--muted); }
+
+  .side { display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  .sh { padding:16px 18px 12px; border-bottom:1px solid var(--line); }
+  .sh > div:first-child { display:flex; justify-content:space-between; align-items:baseline; font-weight:700; gap:10px; }
+  .sh span { font-weight:600; color:var(--muted); font-size:.85rem; font-variant-numeric:tabular-nums; }
+  .sh .close { display:none; }
+  .track { height:5px; border-radius:99px; background:var(--line); margin-top:10px; overflow:hidden; }
+  .track i { display:block; height:100%; width:0; background:var(--ok); transition:width .4s; }
+  #fields { flex:1; overflow-y:auto; overscroll-behavior:contain; padding:6px 18px 16px; }
+  .g h3 { display:flex; justify-content:space-between; margin:16px 0 4px; font-size:.82rem; font-weight:700; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .f { display:grid; grid-template-columns:10px 1fr; gap:0 10px; padding:7px 0; border-top:1px solid var(--line); }
+  .dot { width:9px; height:9px; margin-top:7px; border-radius:50%; border:2px solid var(--line); }
+  .f.on .dot { background:var(--ok); border-color:var(--ok); }
+  .k { font-size:.78rem; color:var(--muted); }
+  .v { font-size:.88rem; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+  .f.off .v { color:var(--muted); }
+  .f.flash { animation:flash 1.6s; }
+  @keyframes flash { from { background:var(--flash); } to { background:transparent; } }
+
+  #scrim { display:none; }
+  .chatnav { display:none; align-items:center; justify-content:space-between; gap:10px;
+    padding:9px 14px; border-bottom:1px solid var(--line); background:var(--surface); }
+  .chatnav span { font-size:.83rem; color:var(--muted); }
+  .chatnav button { font-weight:600; padding:6px 12px; }
+  body.has-report:not(.done) .chatnav { display:flex; }
+
+
+  #done { display:none; flex:1; min-height:0; min-width:0; flex-direction:column; gap:14px; }
+  body.done #done { display:flex; } body.done .grid { display:none; } body.done #ficha { display:none !important; }
+  .okbar { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:14px 20px; }
+  .acciones { display:flex; gap:10px; flex-wrap:wrap; justify-content:flex-end; }
+  .okbar h2 { margin:0; font-size:1.05rem; } .okbar p { margin:0; color:var(--muted); font-size:.88rem; }
+  iframe { flex:1; width:100%; min-height:0; border:1px solid var(--line); border-radius:10px; background:#fff; }
+
+  /* ---------- Responsive ---------- */
+  @media (max-width:1100px) { .grid { gap:14px; } }
+
+  /* Tablet y móvil: la ficha pasa a ser un panel inferior desplegable */
+  @media (max-width:900px) {
+    .grid { grid-template-columns:minmax(0,1fr); }
+    .brand span, .brand i { display:none; }
+    #ficha { display:inline-flex; align-items:center; gap:6px; min-height:36px; font-variant-numeric:tabular-nums; }
+    .side { position:fixed; left:0; right:0; bottom:0; z-index:30; height:78vh; height:78dvh; max-height:calc(100dvh - 48px);
+      border-radius:16px 16px 0 0; border-bottom:0; padding-bottom:var(--sab);
+      transform:translateY(105%); visibility:hidden; transition:transform .3s ease, visibility 0s linear .3s; box-shadow:0 -10px 40px rgba(0,0,0,.25); }
+    body.sheet .side { transform:none; visibility:visible; transition:transform .3s ease; }
+    .sh .close { display:inline-block; padding:4px 10px; font-size:.82rem; }
+    #scrim { display:block; position:fixed; inset:0; z-index:20; background:rgba(5,10,20,.5); opacity:0; pointer-events:none; transition:opacity .3s; }
+    body.sheet #scrim { opacity:1; pointer-events:auto; }
+    body.sheet { overflow:hidden; }
+    .okbar { padding:12px 16px; }
+  }
+
+  @media (max-width:600px) {
+    body { font-size:15px; }
+    .chip.poc { display:none; }
+    .chip#conn .ctx { display:none; }
+    .chip#conn .led { margin-right:0; }
+    .brand { flex:0 0 auto; }
+    .top .right { gap:8px; }
+    .top button { padding:6px 10px; font-size:.88rem; }
+    .msg { margin-bottom:18px; }
+    .hero { margin-top:2vh; }
+    .hero h1 { font-size:1.3rem; }
+    .hero p { font-size:.92rem; }
+    .hint { display:none; }
+    .box { padding:6px 6px 6px 12px; }
+    #send { min-height:40px; }
+    .okbar { flex-direction:column; align-items:stretch; text-align:left; }
+    .acciones { flex-direction:column; justify-content:stretch; }
+    .okbar button { width:100%; min-height:44px; }
+    .wrap { padding-left:calc(8px + var(--sal)); padding-right:calc(8px + var(--sar)); padding-top:8px; }
+    #done { gap:8px; }
+  }
+  @media (max-width:380px) {
+    .chip#conn { font-size:.72rem; padding:2px 7px; }
+    .brand b { font-size:.98rem; }
+  }
+  /* Móvil apaisado: poco alto disponible */
+  @media (max-height:480px) and (orientation:landscape) {
+    .top { min-height:44px; }
+    .hero { margin-top:0; }
+    .hero .orb { --s:36px !important; }
+    .hint, .stat { display:none; }
+    .side { height:calc(100dvh - 12px); max-height:none; }
+  }
+  /* Pantallas táctiles: objetivos de toque y sin zoom automático al enfocar */
+  @media (pointer:coarse) {
+    button { min-height:40px; }
+    textarea { font-size:16px; }
+    .meta button { min-height:32px; padding:0 8px; }
+  }
+  @media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; } }
+
+  .orb { position:relative; width:var(--s,28px); height:var(--s,28px); border-radius:50%; flex:none; background:conic-gradient(#2a56e0,#7a5cff,#14b8a6,#2a56e0); animation:spin 7s linear infinite; }
+  .orb::after { content:""; position:absolute; inset:24%; border-radius:50%; background:var(--head); }
+  .orb.think { animation-duration:1.3s; }
+  .msg .orb::after, .hero .orb::after { background:var(--surface); }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .msg .who { display:flex; align-items:center; gap:7px; }
+  .meta { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-top:4px; font-size:.76rem; color:var(--muted); }
+  .meta button { padding:0 4px; border:0; background:none; font-size:.76rem; color:var(--accent); }
+  .hero { max-width:560px; margin:5vh auto 0; text-align:center; display:flex; flex-direction:column; align-items:center; gap:12px; }
+  .hero h1 { margin:10px 0 0; font-size:1.55rem; letter-spacing:-.02em; }
+  .hero p { margin:0; color:var(--muted); }
+  .chips { display:flex; flex-direction:column; gap:8px; width:100%; margin-top:12px; }
+  .chips button { text-align:left; padding:10px 14px; }
+  .led { display:inline-block; width:7px; height:7px; margin-right:7px; border-radius:50%; background:#8a97a8; }
+  .led.ok { background:#37c28d; } .led.bad { background:#ff7b7b; }
+  .ev { margin:4px 0; padding:5px 0 5px 12px; border-left:2px solid var(--line); font-size:.82rem; color:var(--muted); overflow-wrap:anywhere; }
+
+  /* ---------- AIDM Intelligence: progreso real del servidor ---------- */
+  .intelligence {
+    position:absolute; inset:0; z-index:15; display:none; overflow-y:auto; overscroll-behavior:contain;
+    padding:clamp(18px,4vw,36px); color:#f5f8ff;
+    background:radial-gradient(ellipse at 50% 15%,rgba(72,118,239,.26),transparent 60%),
+               linear-gradient(145deg,#091527,#142847);
+  }
+  .intelligence.active { display:flex; justify-content:center; align-items:center; }
+  .intelligence-inner { width:100%; max-width:540px; margin:auto; text-align:center; }
+  .intelligence-brand { font-size:.74rem; font-weight:700; letter-spacing:.16em; text-transform:uppercase; color:#adc6ff; }
+  .intelligence-core {
+    position:relative; width:108px; height:108px; margin:26px auto 30px;
+    display:grid; place-items:center; border-radius:50%;
+    background:radial-gradient(circle,#2a5091,#172a48 72%);
+    box-shadow:0 0 55px rgba(75,125,253,.3),inset 0 0 20px rgba(122,170,255,.1);
+  }
+  .intelligence-core::before,.intelligence-core::after {
+    content:""; position:absolute; inset:-13px; border:2px dashed #80a8ff;
+    border-radius:50%; animation:intelligence-spin 9s linear infinite;
+  }
+  .intelligence-core::after { inset:-24px; border-color:#48d7c2; opacity:.55; animation-direction:reverse; animation-duration:15s; }
+  .intelligence-core strong { font-size:1.65rem; letter-spacing:.04em; }
+  @keyframes intelligence-spin { to { transform:rotate(360deg); } }
+  .intelligence h2 { font-size:clamp(1.35rem,3vw,1.85rem); line-height:1.25; margin:0 0 8px; }
+  .intelligence-description { max-width:430px; margin:0 auto 23px; color:#bdcae0; font-size:.92rem; }
+  .intelligence-steps { display:grid; gap:9px; text-align:left; }
+  .intelligence-step {
+    display:flex; align-items:center; gap:11px; padding:11px 13px; border-radius:10px;
+    border:1px solid #364966; background:rgba(255,255,255,.035); color:#b8c7dd; font-size:.87rem;
+  }
+  .intelligence-step.current { border-color:#7fa3ff; background:rgba(89,133,247,.18); color:#fff; }
+  .intelligence-step.complete { border-color:#317e70; color:#9ae5d3; }
+  .step-dot { width:10px; height:10px; border-radius:50%; flex:none; background:#7588a6; }
+  .intelligence-step.current .step-dot { background:#83aaff; box-shadow:0 0 14px #6695ff; }
+  .intelligence-step.complete .step-dot { background:#4ed3aa; }
+  .intelligence-progress { height:7px; margin-top:22px; background:#293e60; overflow:hidden; border-radius:20px; }
+  .intelligence-progress-fill { height:100%; width:0%; border-radius:20px; background:linear-gradient(90deg,#5685ff,#55dec0); transition:width .4s ease; }
+  .intelligence-status { min-height:22px; margin-top:12px; font-size:.84rem; color:#c5d5ef; overflow-wrap:anywhere; }
+  .intelligence-timer { margin-top:15px; color:#d9e7ff; font-size:.88rem; font-variant-numeric:tabular-nums; }
+  .intelligence-timer strong { font-size:1.05rem; color:#fff; margin-left:7px; }
+  .intelligence-footnote { margin-top:13px; font-size:.72rem; color:#93a9c9; }
+  @media (max-width:600px) {
+    .intelligence { padding:16px; }
+    .intelligence-core { width:82px; height:82px; margin:23px auto 25px; }
+    .intelligence-core strong { font-size:1.3rem; }
+    .intelligence-step { padding:9px 11px; font-size:.81rem; }
+  }
+
+
+
+
+/* ======================================
+
+   AIDM TECH NEWS
+
+   Noticias durante la generación (fallo 127: carrusel, primero las del sector)
+
+   ====================================== */
+
+.tech-news {
+  margin-top: 22px;
+  padding: 17px;
+  border: 1px solid #385174;
+  border-radius: 13px;
+  background: rgba(255,255,255,.045);
+  text-align: left;
+}
+
+.tech-news-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.tech-news-header h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #fff;
+}
+
+.tech-news-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #8fe4c8;
+}
+
+.tech-news-live::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #52d5a7;
+}
+
+.tech-news-list {
+  min-height: 92px;
+}
+
+/* Una tarjeta grande cada vez: el tema en una etiqueta y una línea de su color a la izquierda (fallo 127, parte 3) */
+.tech-news-card {
+  --tema: #3b82f6;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 150px;  /* etiquetas, título de tres líneas y frase de dos: los puntos y las flechas no saltan */
+  padding: 11px 14px;
+  border: 1px solid #364967;
+  border-left: 3px solid var(--tema);
+  border-radius: 11px;
+  background: rgba(255,255,255,.035);
+  text-decoration: none;
+  transition: background .2s ease;
+  animation: techNewsEntra .45s ease;
+}
+
+.tech-news-card:hover {
+  background: rgba(255,255,255,.1);
+}
+
+.tech-news-card[data-tema="ia"] { --tema: #8b5cf6; }
+.tech-news-card[data-tema="datos"] { --tema: #14b8a6; }
+.tech-news-card[data-tema="cloud"] { --tema: #3b82f6; }
+.tech-news-card[data-tema="digital"] { --tema: #f59e0b; }
+
+.tech-news-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.tech-news-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0d1b2e;
+  background: #8fe4c8;
+}
+
+.tech-news-tema {
+  padding: 1px 7px;
+  border: 1px solid var(--tema);
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #e6edf8;
+}
+
+.tech-news-title {
+  font-size: 13.5px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: #edf3ff;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.tech-news-frase {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #b9c8de;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.tech-news-meta {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #a4b8d5;
+}
+
+.tech-news-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.tech-news-nav[hidden] {
+  display: none;
+}
+
+.tech-news-arrow {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid #385174;
+  border-radius: 50%;
+  background: transparent;
+  color: #cfe0f7;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tech-news-arrow:hover {
+  background: rgba(255,255,255,.1);
+}
+
+.tech-news-dots {
+  display: flex;
+  gap: 6px;
+}
+
+.tech-news-dot {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #4a5f80;
+  cursor: pointer;
+}
+
+.tech-news-dot.on {
+  background: #8fe4c8;
+}
+
+.tech-news-empty {
+  margin: 0;
+  font-size: 13px;
+  color: #b1c4e0;
+}
+
+@keyframes techNewsEntra {
+  from { opacity: 0; transform: translateX(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tech-news-card { animation: none; }
+}
+
+@media (max-width: 600px) {
+  .tech-news {
+    padding: 12px;
+  }
+  .tech-news-card {
+    min-height: 168px;
+  }
+}
+
+
+/* Ocultar contador y fases de ejecución en la pantalla de carga */
+.intelligence-steps,
+.intelligence-timer,
+.intelligence-footnote {
+  display: none !important;
+}
+
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><div class="orb" style="--s:26px"></div><b>AIDM</b><i></i><span>Discovery Agent para proyectos Data & AI</span></div>
+  <div class="right">
+    <span class="chip" id="conn"><i class="led"></i><span class="ctx">Conectando</span></span>
+    <span class="chip poc">Primera PoC</span>
+    <button id="ficha" type="button" aria-controls="side" aria-expanded="false">Ficha <span id="fichaCount">0/20</span></button>
+    <button id="reset" type="button">Nueva sesión</button>
+  </div>
+</header>
+
+<div class="wrap">
+  <main class="grid">
+    <section class="card chat">
+
+      <div id="intelligence" class="intelligence" role="status" aria-label="Generación de propuesta en curso">
+        <div class="intelligence-inner">
+          <div class="intelligence-brand">AIDM · Intelligence Engine</div>
+          <div class="intelligence-core" aria-hidden="true"><strong>AIDM</strong></div>
+          <h2>Construyendo tu solución</h2>
+          <p class="intelligence-description">Transformando los requisitos de tu proyecto en una propuesta tecnológica adaptada a tus objetivos.</p>
+          <div class="intelligence-steps">
+            <div class="intelligence-step" data-stage="0"><span class="step-dot"></span><span>Análisis de requisitos y necesidades</span></div>
+            <div class="intelligence-step" data-stage="1"><span class="step-dot"></span><span>Diseño de la solución tecnológica</span></div>
+            <div class="intelligence-step" data-stage="2"><span class="step-dot"></span><span>Evaluación y validación técnica</span></div>
+            <div class="intelligence-step" data-stage="3"><span class="step-dot"></span><span>Preparación del informe final</span></div>
+          </div>
+          <div class="intelligence-progress" role="progressbar" id="intelligenceProgress" aria-label="Progreso de generación" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="intelligenceFill" class="intelligence-progress-fill"></div>
+          </div>
+          <div id="intelligenceStatus" class="intelligence-status">Esperando datos de progreso…</div>
+          <div class="intelligence-timer">Tiempo de ejecución <strong id="intelligenceTimer">00:00</strong></div>
+          <div class="intelligence-footnote">Las cuatro etapas representan visualmente el progreso global comunicado por el servidor.</div>
+            <!-- Fallo 135: cuadrante de posicionamiento (lo pinta assets/js/cuadrante.js cuando llega) -->
+            <div id="cuadrante"></div>
+            <!-- AIDM Tech News: noticias tecnológicas (fallo 127: carrusel, primero las del sector) -->
+            <section class="tech-news" id="techNews" aria-label="Actualidad tecnológica" aria-roledescription="carrusel">
+              <div class="tech-news-header">
+                <h3>AIDM Tech News</h3>
+                <span class="tech-news-live">Actualidad</span>
+              </div>
+
+              <div id="techNewsList" class="tech-news-list" aria-live="polite">
+                <p class="tech-news-empty">
+                   Consultando noticias tecnológicas...
+                </p>
+              </div>
+
+              <div id="techNewsNav" class="tech-news-nav" hidden>
+                <button type="button" class="tech-news-arrow" id="techNewsPrev" aria-label="Noticia anterior">&#8249;</button>
+                <div id="techNewsDots" class="tech-news-dots"></div>
+                <button type="button" class="tech-news-arrow" id="techNewsNext" aria-label="Noticia siguiente">&#8250;</button>
+              </div>
+        </section>
+
+
+
+        </div>
+      </div>
+
+      <div class="chatnav" id="chatnav"><span>Informe generado</span><button id="verInforme" type="button">Ver informe</button></div>
+      <div id="chat" aria-live="polite"></div>
+      <div class="busy" id="busy"></div>
+      <div class="stat" id="stat"></div>
+      <form id="form">
+        <div class="box">
+          <textarea id="input" rows="1" placeholder="Describe tu proyecto de Data & AI" aria-label="Mensaje"></textarea>
+          <button id="send" class="primary" type="submit">Enviar</button>
+        </div>
+        <p class="hint">Intro para enviar. Mayús + Intro para un salto de línea.</p>
+      </form>
+    </section>
+    <aside class="card side" id="side">
+      <div class="sh"><div>Ficha del proyecto <span id="count">0/20</span><button id="closeSheet" class="close" type="button">Cerrar</button></div><div class="track"><i id="barfill"></i></div></div>
+      <div id="fields"></div>
+    </aside>
+  </main>
+  <div id="scrim"></div>
+
+  <section id="done">
+    <div class="card okbar">
+      <div><h2 id="doneTitle">Propuesta de solución</h2><p>Discovery completado. Descarga el informe o revísalo aquí.</p></div>
+      <div class="acciones"><button id="volverChat" type="button">← Volver al chat</button><button id="abrir" type="button">Abrir en pestaña nueva</button><button id="download" class="primary" type="button">Descargar informe (HTML)</button></div>
+    </div>
+    <iframe id="report" sandbox="allow-scripts allow-same-origin allow-modals" title="Informe de la propuesta"></iframe>
+  </section>
+</div>
+
+<script src="/assets/js/cuadrante.js"></script>
+<script>
+const INTRO = "Describe la estructura y los requisitos de tu proyecto de Data & AI.";
+const GROUPS = [
+  ["Cliente", { nombre_del_cliente:"Cliente", "tamaño_empresa":"Tamaño de la empresa", sector:"Sector", tiene_equipo_datos:"Equipo de datos" }],
+  ["Proyecto", { tipo_de_servicio:"Servicio solicitado", objetivo_del_proyecto:"Objetivo", enfoque_ai:"Enfoque de IA", kpis_de_exito:"KPIs de éxito", plazo_objetivo:"Plazo", restriccion_presupuestaria:"Presupuesto" }],
+  ["Plataforma", { modelo_de_despliegue:"Despliegue", cloud_provider:"Proveedor cloud", tipo_de_arquitectura:"Arquitectura", herramienta_de_visualizacion:"Visualización", integration_scope:"Integración de datos", volumen_de_datos:"Volumen de datos" }],
+  ["Situación actual", { madurez_analitica_actual:"Madurez analítica", tamano_equipo_tecnico:"Equipo técnico", stack_tecnologico_actual:"Stack actual", regulacion_y_compliance:"Compliance" }]
+];
+const $ = (id) => document.getElementById(id);
+const TOTAL_PASOS = 13;
+let messages, busy = false, timer = null, prev = {}, report = { html:"", name:"informe_aidm.html" };
+let avisoVisto = 0, progTxt = "";
+let inicioEjecucion = null;
+
+const SUGGEST = [
+  "Queremos predecir la demanda y optimizar las rutas de reparto de nuestra logística",
+  "Tenemos los datos dispersos en varios sistemas y queremos unificarlos en la nube",
+  "Queremos incorporar IA generativa para automatizar la atención al cliente"
+];
+
+function setSheet(open) {
+  document.body.classList.toggle("sheet", open);
+  $("ficha").setAttribute("aria-expanded", String(open));
+}
+
+function showHero() {
+  const h = document.createElement("div"); h.id = "hero"; h.className = "hero";
+  const o = document.createElement("div"); o.className = "orb"; o.style.setProperty("--s", "60px");
+  const t = document.createElement("h1"); t.textContent = "Cuéntame tu proyecto de Data & AI";
+  const p = document.createElement("p"); p.textContent = "Te haré las preguntas necesarias para entender el caso y preparar una propuesta de solución a medida.";
+  const c = document.createElement("div"); c.className = "chips";
+  SUGGEST.forEach((s) => { const b = document.createElement("button"); b.type = "button"; b.textContent = s; b.onclick = () => { $("input").value = s; $("input").focus(); }; c.appendChild(b); });
+  h.append(o, t, p, c); $("chat").appendChild(h);
+}
+
+function addMsg(role, text, secs) {
+  const hero = $("hero"); if (hero) hero.remove();
+  const m = document.createElement("div"); m.className = "msg " + role;
+  const w = document.createElement("div"); w.className = "who";
+  if (role === "assistant") { const o = document.createElement("span"); o.className = "orb"; o.style.setProperty("--s", "16px"); w.appendChild(o); }
+  w.append(role === "user" ? "Tú" : role === "error" ? "Error" : role === "aviso" ? "Aviso" : "AIDM");
+  const t = document.createElement("div"); t.className = "txt";   // textContent: el texto del modelo nunca se interpreta como HTML
+  m.append(w, t); $("chat").appendChild(m);
+  const hora = new Date().toLocaleTimeString("es-ES", { hour:"2-digit", minute:"2-digit" });
+  const fin = () => {
+    const meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = hora + (secs > 0 ? ", respondido en " + secs + " s" : "");
+    if (role === "assistant") {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = "Copiar";
+      b.onclick = () => { navigator.clipboard.writeText(text); b.textContent = "Copiado"; setTimeout(() => { b.textContent = "Copiar"; }, 1500); };
+      meta.appendChild(b);
+    }
+    if (role === "assistant" || role === "aviso") pintarMd(t, text);
+    m.appendChild(meta); $("chat").scrollTop = $("chat").scrollHeight;
+  };
+  const directo = matchMedia("(prefers-reduced-motion: reduce)").matches || role !== "assistant" || text.length > 600;
+  if (directo) { t.textContent = text; fin(); return; }
+  let i = 0; const paso = Math.max(1, Math.ceil(text.length / 70));
+  const id = setInterval(() => {
+    i += paso; t.textContent = text.slice(0, i); $("chat").scrollTop = $("chat").scrollHeight;
+    if (i >= text.length) { clearInterval(id); fin(); }
+  }, 18);
+}
+
+// Markdown mínimo y seguro (negrita y viñetas) sin innerHTML: el texto nunca se interpreta como HTML.
+function pintarMd(el, text) {
+  el.replaceChildren();
+  const lineas = text.split("\n");
+  lineas.forEach((linea, i) => {
+    const m = linea.match(/^\s*[-*]\s+(.*)$/);
+    if (m) el.append("• ");
+    (m ? m[1] : linea).split(/(\*\*[^*]+\*\*)/).forEach((p) => {
+      if (/^\*\*[^*]+\*\*$/.test(p)) { const b = document.createElement("strong"); b.textContent = p.slice(2, -2); el.append(b); }
+      else if (p) el.append(p);
+    });
+    if (i < lineas.length - 1) el.append("\n");
+  });
+}
+
+function valueText(v) { return Array.isArray(v) ? v.join("; ") : String(v == null ? "" : v).trim(); }
+
+function renderCaso(c) {
+  const root = $("fields"); root.replaceChildren();
+  let filled = 0, total = 0;
+  GROUPS.forEach(([title, fields]) => {
+    const g = document.createElement("div"); g.className = "g";
+    const h = document.createElement("h3"); const hs = document.createElement("span"); hs.textContent = title; const hc = document.createElement("span");
+    h.append(hs, hc); g.appendChild(h);
+    let gf = 0;
+    Object.entries(fields).forEach(([k, label]) => {
+      const v = valueText((c[k] || {}).value); total++;
+      if (v) { filled++; gf++; }
+      const f = document.createElement("div"); f.className = "f " + (v ? "on" : "off");
+      if (v && k in prev && prev[k] !== v) f.classList.add("flash");
+      prev[k] = v;
+      const dot = document.createElement("span"); dot.className = "dot";
+      const box = document.createElement("div");
+      const kk = document.createElement("div"); kk.className = "k"; kk.textContent = label;
+      const vv = document.createElement("div"); vv.className = "v"; vv.textContent = v || "Pendiente"; vv.title = v;
+      box.append(kk, vv); f.append(dot, box); g.appendChild(f);
+    });
+    hc.textContent = gf + "/" + Object.keys(fields).length;
+    root.appendChild(g);
+  });
+  const ev = Array.isArray((c.evidencias || {}).value) ? c.evidencias.value : [];
+  if (ev.length) {
+    const g = document.createElement("div"); g.className = "g";
+    const h = document.createElement("h3"); const a = document.createElement("span"); a.textContent = "Evidencias detectadas";
+    const b = document.createElement("span"); b.textContent = String(ev.length); h.append(a, b); g.appendChild(h);
+    ev.slice(-6).forEach((e) => { const p = document.createElement("div"); p.className = "ev"; p.textContent = e; g.appendChild(p); });
+    root.appendChild(g);
+  }
+  $("count").textContent = filled + "/" + total;
+  $("fichaCount").textContent = filled + "/" + total;
+  $("barfill").style.width = (100 * filled / total) + "%";
+}
+
+function setConn(ok) {
+  const c = $("conn"); c.replaceChildren();
+  const l = document.createElement("i"); l.className = "led " + (ok ? "ok" : "bad");
+  const tx = document.createElement("span"); tx.className = "ctx"; tx.textContent = ok ? "Agente listo" : "Sin conexión con el servidor";
+  c.title = tx.textContent; c.append(l, tx);
+}
+async function refreshCaso() {
+  try { const r = await fetch("/api/caso"); setConn(r.ok); if (r.ok) renderCaso(await r.json()); } catch (e) { setConn(false); }
+}
+
+// Fallo 135: el cuadrante se pide en cada sondeo mientras se genera el informe, hasta tenerlo (204 = aún no)
+let cuadrantePintado = false, pidiendoCuadrante = false;
+async function pedirCuadrante() {
+  if (cuadrantePintado || pidiendoCuadrante || typeof pintarCuadrante !== "function") return;
+  pidiendoCuadrante = true;
+  try {
+    const r = await fetch("/api/posicionamiento");
+    if (r.status === 200) cuadrantePintado = pintarCuadrante($("cuadrante"), await r.json());
+  } catch (err) { /* sin cuadrante: la espera sigue igual */ }
+  finally { pidiendoCuadrante = false; }
+}
+
+async function refreshEstado(silencioso) {
+  try {
+    const r = await fetch("/api/estado"); if (!r.ok) return null;
+    const e = await r.json();
+   
+    (e.avisos || []).forEach((a) => {
+      if (a.id > avisoVisto) { avisoVisto = a.id; if (!silencioso) addMsg("aviso", a.texto); }   // el aviso no entra en messages: los agentes no lo leen
+    });
+    if (busy) {
+      const f = Math.max(0, Math.min(1, Number(e.fraccion) || 0));
+      const b = $("busy"); b.classList.toggle("det", f > 0); b.style.setProperty("--p", (f * 100) + "%");
+      if (e.generando_informe) {
+        actualizarIntelligence(f, e.texto);
+        pedirCuadrante();  // fallo 135
+      }
+      progTxt = f > 0 ? Math.round(f * TOTAL_PASOS) + " de " + TOTAL_PASOS + " pasos" + (e.texto ? " · " + e.texto : "") : "";
+    }
+    return e;
+  } catch (err) { return null; }
+}
+
+function mostrarFinal(html, name) {
+  cerrarIntelligence();
+  report = { html:html || "", name:name || "informe_aidm.html" };
+  setSheet(false);
+  $("doneTitle").textContent = prev.nombre_del_cliente ? "Propuesta de solución para " + prev.nombre_del_cliente : "Propuesta de solución";
+  document.body.classList.add("done", "has-report");
+  if (report.html) $("report").srcdoc = report.html;
+  else { $("report").srcdoc = "<p style='font-family:sans-serif;padding:24px'>No se ha encontrado el informe generado. Revisa la terminal.</p>"; $("download").disabled = true; $("abrir").disabled = true; }
+}
+
+async function mostrarInforme() {
+  try {
+    const r = await fetch("/api/informe"); if (!r.ok) return;
+    const d = await r.json(); await refreshCaso(); mostrarFinal(d.report_html, d.filename);
+  } catch (e) { /* sin informe recuperable: se queda el chat */ }
+}
+
+function volverAlChat() {
+  document.body.classList.remove("done");
+  setSheet(false);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  $("input").focus();
+}
+
+function volverAlInforme() {
+  if (!document.body.classList.contains("has-report")) return;
+  setSheet(false);
+  document.body.classList.add("done");
+}
+
+function resetPantalla() {
+  cerrarIntelligence();
+  cuadrantePintado = false; $("cuadrante").replaceChildren();  // fallo 135
+  report = { html:"", name:"informe_aidm.html" };
+  messages = [{ role:"assistant", content:INTRO }]; prev = {};
+  $("chat").replaceChildren(); showHero(); setSheet(false);
+  document.body.classList.remove("done", "has-report"); $("report").srcdoc = ""; $("download").disabled = false; $("abrir").disabled = false;
+}
+
+// Nueva sesión: único sitio que borra el caso en el servidor.
+async function nuevaSesion() {
+  try {
+    const r = await fetch("/api/reset", { method:"POST" });
+    if (!r.ok) { const d = await r.json().catch(() => ({})); addMsg("error", d.error || "No se pudo reiniciar la sesión (error " + r.status + ")."); return; }
+  } catch (e) { addMsg("error", "No se pudo reiniciar la sesión: " + e.message); return; }
+  resetPantalla(); await refreshEstado(true); await refreshCaso(); $("input").focus();
+}
+
+// Al abrir o recargar la página NO se borra nada: se recupera lo que haya en el servidor.
+async function init() {
+  resetPantalla();
+  const e = await refreshEstado(true);
+  await refreshCaso();
+  if (e && e.ocupado) {
+    setBusy(true);   // la ejecución sigue en el servidor: se espera a que acabe sin tocarla
+    await refreshEstado(true);
+    const w = setInterval(async () => {
+      const s = await refreshEstado();
+      if (s && !s.ocupado) { clearInterval(w); setBusy(false); await refreshCaso(); if (s.completado) await mostrarInforme(); }
+    }, 2000);
+  } else if (e && e.completado) { await mostrarInforme(); }
+  $("input").focus();
+}
+
+
+function textoProgresoSinDuplicar(texto, pasos) {
+  const detalle = String(texto || "").trim();
+  // El servidor puede incluir ya el contador en el texto del paso.
+  const contador = /(?:paso\s*)?\d+\s*de\s*\d+\s*pasos?/gi;
+  const limpio = detalle.replace(contador, "").replace(/^[\s·:–—-]+|[\s·:–—-]+$/g, "").trim();
+  return pasos + " de " + TOTAL_PASOS + " pasos" + (limpio ? " · " + limpio : "");
+}
+
+function actualizarReloj() {
+  if (inicioEjecucion === null) return;
+  const segundos = Math.floor((Date.now() - inicioEjecucion) / 1000);
+  const mm = String(Math.floor(segundos / 60)).padStart(2, "0");
+  const ss = String(segundos % 60).padStart(2, "0");
+  $("intelligenceTimer").textContent = mm + ":" + ss;
+}
+
+function actualizarIntelligence(fraccion, texto) {
+  if (!busy) return;
+  const f = Math.max(0, Math.min(1, Number(fraccion) || 0));
+  // No mostrar una evolución simulada. Si la API aún no comunica avance,
+  // la aplicación mantiene su indicador de espera original.
+  $("intelligence").classList.add("active");
+  $("intelligenceFill").style.width = (100 * f) + "%";
+  $("intelligenceProgress").setAttribute("aria-valuenow", String(Math.round(100 * f)));
+  const etapa = Math.min(3, Math.floor(f * 4));
+  $("intelligence").querySelectorAll(".intelligence-step").forEach((el, i) => {
+    el.classList.toggle("complete", i < etapa);
+    el.classList.toggle("current", i === etapa);
+  });
+  const pasos = Math.round(f * TOTAL_PASOS);
+  $("intelligenceStatus").textContent = textoProgresoSinDuplicar(texto, pasos);
+}
+
+function cerrarIntelligence() {
+  $("intelligence").classList.remove("active");
+  $("intelligenceFill").style.width = "0%";
+  $("intelligenceProgress").setAttribute("aria-valuenow", "0");
+  $("intelligenceStatus").textContent = "Esperando datos de progreso…";
+  $("intelligenceTimer").textContent = "00:00";
+  $("intelligence").querySelectorAll(".intelligence-step").forEach(el => {
+    el.classList.remove("complete", "current");
+  });
+}
+
+
+/* ==========================================
+
+   AIDM TECH NEWS - Noticias reales
+
+   Fallo 127: carrusel de una tarjeta, pasa solo cada 7 s y se para con el ratón encima; la frase de
+
+   cada noticia llega en una segunda petición, a los 4 s (parte 3)
+
+   ========================================== */
+
+let noticiasTimer = null;
+let carruselTimer = null;
+let carruselPausado = false;
+let carruselListo = false;
+let noticiasActuales = [];
+let noticiaActual = 0;
+
+let frasesTimer = null;
+
+// El tema de cada noticia, en la etiqueta de la tarjeta (el color lo pone el CSS)
+const TEMAS_NOTICIAS = { ia: "IA", datos: "Datos", cloud: "Cloud", digital: "Digitalización" };
+
+function fechaNoticia(valor) {
+    if (!valor) return "";
+    const fecha = new Date(valor);
+    if (isNaN(fecha.getTime())) return "";
+    return fecha.toLocaleDateString("es-ES", { day: "2-digit", month: "short", year: "numeric" });
+}
+
+function tarjetaNoticia(noticia) {
+    const enlace = document.createElement("a");
+    enlace.className = "tech-news-card";
+    enlace.dataset.tema = TEMAS_NOTICIAS[noticia.tema] ? noticia.tema : "datos";
+    enlace.href = noticia.url;
+    enlace.target = "_blank";
+    enlace.rel = "noopener noreferrer";
+
+    const etiquetas = document.createElement("div");
+    etiquetas.className = "tech-news-tags";
+    if (noticia.del_sector) {
+        const sector = document.createElement("span");
+        sector.className = "tech-news-tag";
+        sector.textContent = "Tu sector";
+        etiquetas.appendChild(sector);
+    }
+    const tema = document.createElement("span");
+    tema.className = "tech-news-tema";
+    tema.textContent = TEMAS_NOTICIAS[enlace.dataset.tema];
+    etiquetas.appendChild(tema);
+
+    const titulo = document.createElement("div");
+    titulo.className = "tech-news-title";
+    titulo.textContent = noticia.titulo;
+    enlace.append(etiquetas, titulo);
+
+    if (noticia.frase) {  // la descripción que publica el medio, si la hay
+        const frase = document.createElement("div");
+        frase.className = "tech-news-frase";
+        frase.textContent = noticia.frase;
+        enlace.appendChild(frase);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "tech-news-meta";
+    meta.textContent = [noticia.fuente, fechaNoticia(noticia.fecha)].filter(Boolean).join(" · ");
+    enlace.appendChild(meta);
+    return enlace;
+}
+
+function mostrarNoticia(indice) {
+    const lista = document.getElementById("techNewsList");
+    if (!lista || !noticiasActuales.length) return;
+    const total = noticiasActuales.length;
+    noticiaActual = ((indice % total) + total) % total;
+    lista.replaceChildren(tarjetaNoticia(noticiasActuales[noticiaActual]));
+    marcarPunto();
+}
+
+function marcarPunto() {
+    document.querySelectorAll("#techNewsDots .tech-news-dot").forEach((punto, n) => {
+        punto.classList.toggle("on", n === noticiaActual);
+        punto.setAttribute("aria-current", n === noticiaActual ? "true" : "false");
+    });
+}
+
+// Parte 4: cuando llegan las frases (o un título corregido), la tarjeta que se ve se completa en su sitio, sin volver
+// a pintarla: la animación de entrada queda solo para el cambio de noticia
+function completarTarjeta(noticia) {
+    const tarjeta = document.querySelector("#techNewsList .tech-news-card");
+    if (!tarjeta || tarjeta.getAttribute("href") !== noticia.url) return false;
+    tarjeta.querySelector(".tech-news-title").textContent = noticia.titulo;
+    let frase = tarjeta.querySelector(".tech-news-frase");
+    if (noticia.frase && !frase) {
+        frase = document.createElement("div");
+        frase.className = "tech-news-frase";
+        tarjeta.insertBefore(frase, tarjeta.querySelector(".tech-news-meta"));
+    }
+    if (frase) frase.textContent = noticia.frase || "";
+    return true;
+}
+
+function pintarPuntos() {
+    const nav = document.getElementById("techNewsNav");
+    const puntos = document.getElementById("techNewsDots");
+    if (!nav || !puntos) return;
+    puntos.replaceChildren();
+    noticiasActuales.forEach((noticia, n) => {
+        const punto = document.createElement("button");
+        punto.type = "button";
+        punto.className = "tech-news-dot";
+        punto.setAttribute("aria-label", "Noticia " + (n + 1) + " de " + noticiasActuales.length);
+        punto.addEventListener("click", () => mostrarNoticia(n));
+        puntos.appendChild(punto);
+    });
+    nav.hidden = noticiasActuales.length < 2;
+}
+
+function prepararCarrusel() {
+    if (carruselListo) return;
+    const bloque = document.getElementById("techNews");
+    if (!bloque) return;
+    carruselListo = true;
+    bloque.addEventListener("mouseenter", () => { carruselPausado = true; });
+    bloque.addEventListener("mouseleave", () => { carruselPausado = false; });
+    bloque.addEventListener("focusin", () => { carruselPausado = true; });
+    bloque.addEventListener("focusout", () => { carruselPausado = false; });
+    document.getElementById("techNewsPrev").addEventListener("click", () => mostrarNoticia(noticiaActual - 1));
+    document.getElementById("techNewsNext").addEventListener("click", () => mostrarNoticia(noticiaActual + 1));
+}
+
+function mensajeNoticias(texto) {
+    const lista = document.getElementById("techNewsList");
+    if (!lista) return;
+    const mensaje = document.createElement("p");
+    mensaje.className = "tech-news-empty";
+    mensaje.textContent = texto;
+    lista.replaceChildren(mensaje);
+    const nav = document.getElementById("techNewsNav");
+    if (nav) nav.hidden = true;
+}
+
+async function actualizarNoticias() {
+    const lista = document.getElementById("techNewsList");
+    if (!lista) return;
+    try {
+        const respuesta = await fetch("/api/noticias");
+        if (!respuesta.ok) {
+            throw new Error("No se pudieron obtener noticias");
+        }
+        const data = await respuesta.json();
+        const noticias = (data.noticias || []).slice(0, 10);
+        if (!noticias.length) {
+            if (!noticiasActuales.length) mensajeNoticias("No hay noticias recientes disponibles.");
+            return;
+        }
+        const actual = noticiasActuales[noticiaActual];
+        const mismas = noticias.length === noticiasActuales.length &&
+            noticias.every((n, i) => n.url === noticiasActuales[i].url);
+        noticiasActuales = noticias;
+        if (!mismas) pintarPuntos();
+        const sigue = actual ? noticias.findIndex(n => n.url === actual.url) : -1;
+        if (sigue >= 0 && completarTarjeta(noticias[sigue])) {
+            noticiaActual = sigue;
+            marcarPunto();
+        } else {
+            mostrarNoticia(sigue >= 0 ? sigue : 0);
+        }
+        clearTimeout(frasesTimer);
+        if (data.frases_pendientes && busy) frasesTimer = setTimeout(actualizarNoticias, 4000);
+    } catch (error) {
+        if (noticiasActuales.length) return;
+        mensajeNoticias("Las noticias no están disponibles en este momento.");
+    }
+}
+
+function iniciarNoticias() {
+    detenerNoticias();
+    prepararCarrusel();
+    actualizarNoticias();
+    noticiasTimer = setInterval(() => {
+        if (busy) actualizarNoticias();
+    }, 60000);
+    carruselTimer = setInterval(() => {
+        if (!carruselPausado && noticiasActuales.length > 1) mostrarNoticia(noticiaActual + 1);
+    }, 7000);
+}
+
+function detenerNoticias() {
+    if (noticiasTimer !== null) {
+        clearInterval(noticiasTimer);
+        noticiasTimer = null;
+    }
+    if (carruselTimer !== null) {
+        clearInterval(carruselTimer);
+        carruselTimer = null;
+    }
+    clearTimeout(frasesTimer);
+}
+
+
+function setBusy(on) {
+  busy = on;
+  if (!on) { inicioEjecucion = null; cerrarIntelligence(); }
+  $("send").disabled = on; $("input").disabled = on; $("reset").disabled = on;
+  $("busy").classList.toggle("on", on); if (!on) $("busy").classList.remove("det"); progTxt = "";
+  document.querySelector(".top .orb").classList.toggle("think", on);
+  clearInterval(timer);
+  if (on) {
+    iniciarNoticias();
+    const t0 = Date.now();
+    inicioEjecucion = t0;
+    actualizarReloj();
+    const tick = () => {
+      actualizarReloj();
+      const s = Math.round((Date.now() - t0) / 1000);
+      $("stat").textContent = (progTxt || (s < 15 ? "Analizando tu respuesta" : "Sigue trabajando. Preparar la propuesta completa puede llevar unos minutos")) + " (" + s + " s)";
+      if (s > 0 && s % 3 === 0) { refreshCaso(); refreshEstado(); }   // la ficha se rellena mientras el agente trabaja
+    };
+    tick(); timer = setInterval(tick, 1000);
+  } else { $("stat").textContent = "";
+      detenerNoticias();
+   }
+}
+
+async function send(text) {
+  messages.push({ role:"user", content:text }); addMsg("user", text); setBusy(true); const t0 = Date.now();
+  try {
+    const r = await fetch("/api/chat", { method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({ prompt:text, history:messages }) });
+    const data = await r.json();
+    if (!r.ok || data.error) throw new Error(data.error || data.detail || "Error " + r.status);
+    if (data.completed) {
+      await refreshCaso();
+      mostrarFinal(data.report_html, data.filename);
+    } else { messages.push({ role:"assistant", content:data.reply }); addMsg("assistant", data.reply, Math.round((Date.now() - t0) / 1000)); }
+  } catch (e) {
+    addMsg("error", "No se pudo ejecutar el agente. Revisa el modelo y las claves en .env. Detalle: " + e.message);
+  } finally { setBusy(false); await refreshCaso(); $("input").focus(); }
+}
+
+$("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const text = $("input").value.trim();
+  if (!text || busy) return;
+  $("input").value = ""; $("input").style.height = "auto"; send(text);
+});
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("form").requestSubmit(); } });
+$("input").addEventListener("input", (e) => { e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; });
+$("download").addEventListener("click", () => {
+  const url = URL.createObjectURL(new Blob([report.html], { type:"text/html" }));
+  Object.assign(document.createElement("a"), { href:url, download:report.name }).click();
+  URL.revokeObjectURL(url);
+});
+$("abrir").addEventListener("click", () => {
+  const url = URL.createObjectURL(new Blob([report.html], { type:"text/html" }));
+  window.open(url, "_blank"); setTimeout(() => URL.revokeObjectURL(url), 60000);
+});
+$("volverChat").addEventListener("click", volverAlChat);
+$("verInforme").addEventListener("click", volverAlInforme);
+$("reset").addEventListener("click", () => { if (!busy) nuevaSesion(); });
+$("ficha").addEventListener("click", () => setSheet(!document.body.classList.contains("sheet")));
+$("closeSheet").addEventListener("click", () => setSheet(false));
+$("scrim").addEventListener("click", () => setSheet(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") setSheet(false); });
+matchMedia("(min-width:901px)").addEventListener("change", (e) => { if (e.matches) setSheet(false); });
+init();   // al abrir la página se recupera el estado del servidor; no se borra nada
+</script>
+</body>
+</html>

@@ -1,4 +1,5 @@
 import csv
+import difflib
 import logging
 
 import os
@@ -6,19 +7,26 @@ import re
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
-from typing import Any, Literal, get_args, get_origin
+from types import UnionType
+from typing import Any, Literal, Union, get_args, get_origin
 import json
 import textwrap
 
 import litellm
+import yaml  # fallo 85: el tipo de cambio de data_structures/costes.yaml
+import progreso
+from agents import inventario as inventario_mod  # fallo 88
 from crewai import Agent, Crew, Process, Task
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, ValidationError
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator, ValidationError
 import gateway
 
-from utils import (_make_agent, _normalize_text, build_llm, contexto_cliente, es_valor_de_relleno,
-                   load_agents_config, md_to_html)
+from utils import (_CANTIDAD_RE, _IMPORTE as _IMPORTE_CLIENTE, _make_agent, _normalize_text, _valor_cantidad, build_llm,
+                   contexto_cliente, es_valor_de_relleno, load_agents_config, md_to_html,
+                   necesita_puerta_de_enlace, PUERTA_DE_ENLACE, regla_integration_runtime,
+                   regla_puerta_de_enlace)
 
 logger = logging.getLogger("aidm")
 
@@ -46,8 +54,8 @@ def _patch_crewai_union_schema() -> None:
                          enrich_descriptions=enrich_descriptions, in_progress=in_progress)
 
         _su._json_schema_to_pydantic_type = _patched
-    except Exception:
-        pass
+    except Exception as exc:  # revisión: sin el parche, Groq rechaza los esquemas con uniones
+        logger.warning("No se pudo aplicar el parche de CrewAI para los esquemas con uniones: %s", exc)
 
 
 _patch_crewai_union_schema()
@@ -79,8 +87,8 @@ def _patch_crewai_force_required() -> None:
             return result
 
         _su.force_additional_properties_false = _patched
-    except Exception:
-        pass
+    except Exception as exc:  # revisión: sin el parche, Groq rechaza los esquemas con required vacío
+        logger.warning("No se pudo aplicar el parche de CrewAI para required vacío: %s", exc)
 
 
 _patch_crewai_force_required()
@@ -103,6 +111,8 @@ class ResumenEjecutivo(BaseModel):
 
 Categoria = Literal["infraestructura", "licencias", "formacion", "mantenimiento"]
 Periodicidad = Literal["mensual", "anual", "unico"]
+Fase = Literal["mvp", "proyecto_completo"]  # fallo 86
+Moneda = Literal["EUR", "USD"]  # fallo 85
 
 
 def _a_numero(valor: Any) -> Any:
@@ -165,7 +175,56 @@ class ComponenteCoste(BaseModel):
                     "Con tarifa, mensual")
     referencia: str = Field(description="De dónde salen las unidades (el uso que estimas) y, sin tarifa, el precio "
                                         "unitario: precio público, tarifa de mercado…")
+    # Fallo 86: el 12 nov, IoT, SageMaker, Rekognition y Macie se pagaban en los 4 meses del MVP aunque iban en la fase 2
+    fase: Fase = Field(default="mvp", description="Desde qué alcance se paga: mvp si entra en el MVP (o si el cliente "
+                                                  "no pide un MVP); proyecto_completo si solo entra después del MVP")
+    # Fallo 85: el 12 nov, los precios de AWS en dólares salían como euros con el mismo número, y S3 costaba lo mismo
+    # cada mes aunque entraban 500 GB nuevos cada mes
+    moneda: Moneda = Field(default="EUR", description="Moneda del precio unitario: EUR, o USD si el precio público "
+                                                      "está en dólares (el programa lo pasa a euros)")
+    acumulativo: bool = Field(default=False, description="true si es almacenamiento que crece cada mes con lo que "
+                                                         "entra (el lago de datos): entonces unidades es lo que entra "
+                                                         "en un mes, y el programa suma lo que se va acumulando")
     _cantidad: float | None = PrivateAttr(default=None)  # fallo 53: el uso que dio el modelo, antes de pasarlo a paquetes
+    _en_sus_datos: bool = PrivateAttr(default=False)  # fallo 136: licencia que ya tiene, comprobada por el fallo 101
+
+    @field_validator("moneda", mode="before")
+    @classmethod
+    def _moneda_sin_variantes(cls, valor: Any) -> Any:
+        """Fallo 85: «$», «dólares», «usd» → USD; «€», «euros» → EUR."""
+        if not isinstance(valor, str):
+            return valor
+        texto = _normalize_text(valor)
+        return "USD" if ("$" in valor or "usd" in texto or "dolar" in texto) else "EUR" if (
+            "€" in valor or "eur" in texto) else valor
+
+    @field_validator("acumulativo", mode="before")
+    @classmethod
+    def _acumulativo_de_texto(cls, valor: Any) -> Any:
+        """Fallo 119: «sí», «true (crece cada mes)», «no» → booleano. El 21 nov la tarea se repitió por esto."""
+        if valor is None:
+            return False
+        if not isinstance(valor, str):
+            return valor
+        texto = _normalize_text(valor)
+        if re.match(r"(?:true|si|yes|verdadero|1)\b", texto):
+            return True
+        if not texto or re.match(r"(?:false|no|falso|0)\b", texto):
+            return False
+        return valor
+
+    @field_validator("fase", mode="before")
+    @classmethod
+    def _fase_sin_variantes(cls, valor: Any) -> Any:
+        """Fallo 86: «MVP», «Fase 1» → mvp; «Proyecto completo», «Fase 2», «resto» → proyecto_completo."""
+        if not isinstance(valor, str):
+            return valor
+        texto = _normalize_text(valor)
+        if any(p in texto for p in ("complet", "fase 2", "segunda", "resto", "full", "phase 2")):
+            return "proyecto_completo"
+        if any(p in texto for p in ("mvp", "piloto", "pilot", "fase 1", "primera", "phase 1")):
+            return "mvp"
+        return valor
 
     @property
     def importe_eur(self) -> float:
@@ -199,6 +258,7 @@ class CostEstimationReport(BaseModel):
 class EstimationResult(BaseModel):
     cost_estimation: str
     team_profiles: str
+    cifras_costes: dict = {}  # fallo 132: las del «Resumen ejecutivo», para la pestaña Resumen del informe
 
 
 
@@ -219,6 +279,28 @@ def _perfiles_con_tarifa() -> list[str]:
 PERFILES_CON_TARIFA = _perfiles_con_tarifa()  # lista cerrada de perfiles que puede usar el agente; si no hay CSV, queda vacía
 
 
+def _notas_de_tarifa() -> dict[str, str]:
+    """Fallo 118: la columna Nota de bd/costes_perfil.csv, {perfil en minúsculas: nota}; la llevan las tarifas que no
+    son de la tabla oficial de la empresa (la de Project Manager, orientativa)."""
+    if not CSV_TARIFAS.exists():
+        return {}
+    with open(CSV_TARIFAS, encoding="utf-8-sig", newline="") as f:
+        return {_clave_perfil(fila.get("Perfil") or ""): (fila.get("Nota") or "").strip()
+                for fila in csv.DictReader(f, skipinitialspace=True) if (fila.get("Nota") or "").strip()}
+
+
+# Fallo 118: la gestión del proyecto tiene perfil en la tabla. El 21 nov el equipo la llamó «Gestión del Proyecto y
+# Coordinación del Servicio (Project Management / Scrum Master)» y salió «sin tarifa». Solo se reconocen nombres que
+# dicen gestión, jefatura o dirección del proyecto; «Data Product Manager» es otro perfil
+PROJECT_MANAGER = next((p for p in PERFILES_CON_TARIFA if _clave_perfil(p) == "project manager"), "")
+_GESTION_DE_PROYECTO = re.compile(r"\bproject manag|\bgestion (?:del?|de los) proyectos?\b|"
+                                  r"\b(?:jefe|jefa|director|directora) (?:del?) proyectos?\b")
+
+
+def _es_gestion_de_proyecto(nombre: str) -> bool:
+    return bool(PROJECT_MANAGER) and bool(_GESTION_DE_PROYECTO.search(_normalize_text(nombre or "")))
+
+
 class PerfilEquipo(BaseModel):
     # El enum va solo en el esquema que ve el modelo. Python acepta cualquier nombre para no perder el
     # equipo entero por uno mal escrito: el que no tenga tarifa se marca y se avisa junto al total.
@@ -235,10 +317,23 @@ class PerfilEquipo(BaseModel):
 
 class FuncionSinTarifa(BaseModel):
     funcion: str = Field(description="Trabajo de una persona que no encaja en ningún perfil de la tabla de tarifas "
-                                     "(por ejemplo, la gestión del proyecto)")
+                                     "(por ejemplo, un experto en un programa concreto del cliente). Si lo hace "
+                                     "personal del propio cliente, el nombre termina en «(equipo del cliente)»")  # 118, 136
     horas_mes: int = Field(default=0, description="Horas al mes que necesita en el desarrollo")
     # Fallo 55: como los perfiles, con las horas de la implantación aparte; antes el modelo partía la función en dos
     horas_mes_implantacion: int = Field(default=0, description="Horas al mes en la implantación; 0 si no participa")
+
+
+# Fallo 136: una función que hace el personal del propio cliente («Soporte de redes de las tiendas (Equipo Técnico del
+# Cliente)») no es coste de Inetum: se lista aparte y no cuenta para el encaje provisional ni para el mínimo sin tarifa.
+# «Experto en Business Central del cliente» sí es de Inetum: hace falta que diga que es su equipo o su personal
+_DEL_CLIENTE = re.compile(r"\b(?:equipo|personal|plantilla|departamento|area|it|sistemas|tecnicos?)\b(?:\s+\S+){0,3}?"
+                          r"\s+del (?:propio )?cliente\b|\b(?:a cargo|por parte) del cliente\b|\bdel propio cliente\b|"
+                          r"\b(?:client|customer)(?:'s)? (?:team|staff|it)\b")
+
+
+def es_del_cliente(funcion: str) -> bool:
+    return bool(_DEL_CLIENTE.search(_normalize_text(funcion or "")))
 
 
 def _funcion_y_fase(nombre: str) -> tuple[str, str | None]:
@@ -254,7 +349,7 @@ def _funcion_y_fase(nombre: str) -> tuple[str, str | None]:
     return nombre.strip(), None
 
 
-class EquipoEstimado(BaseModel):
+class _EquipoDeUnAlcance(BaseModel):
     perfiles: list[PerfilEquipo]
 
     meses_min: int = Field(description="Meses de trabajo del equipo según el plazo del cliente, implantación incluida "
@@ -298,6 +393,42 @@ class EquipoEstimado(BaseModel):
             union.horas_mes_implantacion = max(union.horas_mes_implantacion, horas_impl)
         return list(unidas.values())
 
+    @model_validator(mode="after")
+    def _gestion_con_tarifa(self):
+        """Fallo 118: la gestión del proyecto va con el perfil Project Manager de la tabla, aunque el modelo la nombre
+        de otra forma o la deje como función sin tarifa (con nivel Middle: su tarifa es la misma en los tres)."""
+        for p in self.perfiles:
+            if _clave_perfil(p.perfil) != _clave_perfil(PROJECT_MANAGER) and _es_gestion_de_proyecto(p.perfil):
+                logger.info("«%s» es la gestión del proyecto: va como %s", p.perfil, PROJECT_MANAGER)
+                p.perfil = PROJECT_MANAGER
+        gestion = [f for f in self.funciones_sin_tarifa if _es_gestion_de_proyecto(f.funcion)]
+        for f in gestion:
+            logger.info("La función «%s» es la gestión del proyecto: va como %s", f.funcion, PROJECT_MANAGER)
+            self.perfiles.append(PerfilEquipo(perfil=PROJECT_MANAGER, nivel="Middle", horas_mes=f.horas_mes,
+                                              horas_mes_implantacion=f.horas_mes_implantacion))
+        self.funciones_sin_tarifa = [f for f in self.funciones_sin_tarifa if f not in gestion]
+        return self
+
+
+# Fallo 86: el 14 nov, costes salió con «4–10 meses» y encaje «Medio» porque «cabía el escenario bajo», que era el
+# equipo completo (con Data Scientist y AI Engineer) durante 4 meses: ni el MVP ni el proyecto. Ahora se valoran dos
+# alcances por separado: el MVP (o el único, si no lo hay) y lo que va después hasta el proyecto completo, cada uno
+# con sus meses y su equipo. El proyecto completo es la suma, en Python; el rango bajo–alto es la incertidumbre de un
+# mismo alcance.
+class EquipoDelResto(_EquipoDeUnAlcance):
+    meses_min: int = Field(description="Meses que van después del MVP hasta tener el proyecto completo, implantación "
+                                       "incluida (escenario corto); solo los de después del MVP")
+    meses_max: int = Field(description="Meses que van después del MVP hasta tener el proyecto completo, implantación "
+                                       "incluida (escenario largo); solo los de después del MVP")
+
+
+class EquipoEstimado(_EquipoDeUnAlcance):
+    resto_del_proyecto: EquipoDelResto | None = Field(
+        default=None,
+        description="Si el cliente pide un MVP o piloto y después el proyecto completo: el equipo de los meses que van "
+                    "después del MVP hasta completarlo, con sus perfiles, horas y meses (solo los de después). null "
+                    "si el plazo del cliente no tiene un MVP y luego el proyecto completo")
+
 def _eur(valor: float) -> str:
     """12345.6 -> '12.346 €'"""
     return f"{valor:,.0f} €".replace(",", ".")
@@ -330,7 +461,7 @@ def _cargar_tarifas() -> dict[tuple[str, str], float]:
     return tarifas
 
 
-def _calcular_equipo(equipo: EquipoEstimado, tarifas: dict[tuple[str, str], float]) -> dict:
+def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], float]) -> dict:
     """Coste del equipo calculado en Python (horas × tarifa del CSV), nunca por el LLM.
 
     Fallo 43: si el equipo trae fase de implantación (sus meses y horas de algún perfil), el desarrollo y la
@@ -369,6 +500,7 @@ def _calcular_equipo(equipo: EquipoEstimado, tarifas: dict[tuple[str, str], floa
     dev_min, dev_max = meses_min - meses_impl, meses_max - meses_impl
 
     filas, no_sumados = [], []
+    notas, con_nota = _notas_de_tarifa(), []  # fallo 118
     mensual_dev = mensual_impl = 0.0
     falta_dev = falta_impl = 0  # horas al mes sin tarifa, por fase
     for p in equipo.perfiles:
@@ -386,8 +518,13 @@ def _calcular_equipo(equipo: EquipoEstimado, tarifas: dict[tuple[str, str], floa
             continue
         mensual_dev += p.horas_mes * tarifa
         mensual_impl += h_impl * tarifa
-        filas.append(f"| {nombre} | {p.nivel} | {_eur(tarifa)}/h | {p.horas_mes} | {h_impl} |" if con_fases
-                     else f"| {nombre} | {p.nivel} | {p.horas_mes} | {_eur(tarifa)}/h | {_eur(p.horas_mes * tarifa)} |")
+        # Fallo 118: una tarifa con nota en la tabla (la de Project Manager) no es la oficial: se dice al lado
+        orientativa = " (tarifa orientativa)" if _clave_perfil(p.perfil) in notas else ""
+        if orientativa and nombre not in con_nota:
+            con_nota.append(nombre)
+        filas.append(f"| {nombre} | {p.nivel} | {_eur(tarifa)}/h{orientativa} | {p.horas_mes} | {h_impl} |" if con_fases
+                     else f"| {nombre} | {p.nivel} | {p.horas_mes} | {_eur(tarifa)}/h{orientativa} | "
+                          f"{_eur(p.horas_mes * tarifa)} |")
 
     desarrollo_min, desarrollo_max = mensual_dev * dev_min, mensual_dev * dev_max
     implantacion = mensual_impl * meses_impl
@@ -415,11 +552,15 @@ def _calcular_equipo(equipo: EquipoEstimado, tarifas: dict[tuple[str, str], floa
             "",
             f"**Coste del equipo en {meses} meses: {_rango(total_min, total_max)}**",
         ]
+    if con_nota:  # fallo 118
+        lineas += ["", f"Tarifa orientativa: la de {_lista(con_nota)} no es de la tabla oficial de tarifas de la "
+                       "empresa."]
     if sin_meses: #Fallo 61: aviso de que se ha contado 1 mes de implantación aunque el equipo trajera 0 meses para ella
         lineas += ["", "Ojo: el equipo traía horas de implantación, pero ningún mes para ella. Se ha contado 1 mes, el "
                        "último del plazo; revisa cuántos hacen falta."]
     # Funciones que el agente no pudo asignar a un perfil con tarifa: tampoco se suman
     # Fallo 55: cada una con sus horas en el desarrollo y en la implantación, como los perfiles
+    del_cliente = []  # fallo 136: las del personal del cliente, aparte
     for f in equipo.funciones_sin_tarifa:
         nombre = f.funcion.strip().replace("|", "/")
         if not nombre:
@@ -428,26 +569,62 @@ def _calcular_equipo(equipo: EquipoEstimado, tarifas: dict[tuple[str, str], floa
         if not con_fases:  # sin fase de implantación, todos los meses son de desarrollo
             h_dev, h_impl = h_dev or h_impl, 0
         if h_dev and h_impl:
-            no_sumados.append(f"{nombre} ({h_dev} h/mes y {h_impl} h/mes en implantación)")
+            texto = f"{nombre} ({h_dev} h/mes y {h_impl} h/mes en implantación)"
         elif h_dev or h_impl:
-            no_sumados.append(f"{nombre} ({h_dev} h/mes)" if h_dev else f"{nombre} ({h_impl} h/mes en implantación)")
+            texto = f"{nombre} ({h_dev} h/mes)" if h_dev else f"{nombre} ({h_impl} h/mes en implantación)"
         else:
-            no_sumados.append(nombre)
+            texto = nombre
+        if es_del_cliente(nombre):
+            del_cliente.append(texto)
+            continue
+        no_sumados.append(texto)
         falta_dev += h_dev
         falta_impl += h_impl
     if no_sumados:
         lineas += ["", f"Sin presupuestar, porque no tienen tarifa en la tabla: {'; '.join(no_sumados)}."]
+    if del_cliente:
+        lineas += ["", "A cargo del cliente (dedicación de su propio equipo; no es coste de Inetum ni se presupuesta): "
+                       f"{'; '.join(del_cliente)}."]
     # Fallo 42 (C16): para el encaje, un mínimo por lo que falta, a la tarifa más baja de la tabla
     tarifa_minima = min(tarifas.values(), default=0.0)
     falta_min = tarifa_minima * (falta_dev * dev_min + falta_impl * meses_impl)
     falta_max = tarifa_minima * (falta_dev * dev_max + falta_impl * meses_impl)
     return {"mensual": mensual_dev, "total_min": total_min, "total_max": total_max,
-            "meses_min": meses_min, "meses_max": meses_max, "no_sumados": no_sumados,
+            "meses_min": meses_min, "meses_max": meses_max, "no_sumados": no_sumados, "del_cliente": del_cliente,
             "meses_implantacion": meses_impl, "desarrollo_min": desarrollo_min, "desarrollo_max": desarrollo_max,
             "implantacion": implantacion,
             "horas_sin_tarifa": falta_dev, "horas_sin_tarifa_impl": falta_impl, "tarifa_minima": tarifa_minima,
             "falta_min": falta_min, "falta_max": falta_max,
+            "modelo": equipo,  # fallo 103: para recalcularlo con las horas ajustadas al presupuesto
             "texto": "\n".join(lineas)}
+
+
+def _equipo_ajustado(equipo: dict, factor: float) -> dict:
+    """Fallo 103: el mismo equipo (y el del resto del proyecto, si lo hay) con las horas de cada perfil y de cada
+    función sin tarifa multiplicadas por `factor` y redondeadas hacia abajo, calculado igual que el propuesto. Son las
+    mismas personas con menos horas: no lo estima nadie, se recorta en proporción."""
+    tarifas = _cargar_tarifas()
+
+    def escalar(alcance: _EquipoDeUnAlcance) -> _EquipoDeUnAlcance:
+        horas = lambda h: int(max(h, 0) * factor)
+        return alcance.model_copy(update={
+            "perfiles": [p.model_copy(update={"horas_mes": horas(p.horas_mes),
+                                              "horas_mes_implantacion": horas(p.horas_mes_implantacion)})
+                         for p in alcance.perfiles],
+            "funciones_sin_tarifa": [f.model_copy(update={"horas_mes": horas(f.horas_mes),
+                                                          "horas_mes_implantacion": horas(f.horas_mes_implantacion)})
+                                     for f in alcance.funciones_sin_tarifa]})
+
+    nivel = logger.level
+    logger.setLevel(logging.ERROR)  # los avisos del equipo ya salieron con el propuesto
+    try:
+        ajustado = _calcular_equipo(escalar(equipo["modelo"]), tarifas)
+        if equipo.get("resto"):
+            ajustado["resto"] = _calcular_equipo(escalar(equipo["resto"]["modelo"]), tarifas)
+    finally:
+        logger.setLevel(nivel)
+    ajustado["factor"] = factor
+    return ajustado
 
 
 def _encaje_presupuesto(total_min: float, total_max: float, presupuesto: int) -> tuple[str, str]:
@@ -460,6 +637,84 @@ def _encaje_presupuesto(total_min: float, total_max: float, presupuesto: int) ->
         return "medio", (f"Solo el escenario bajo ({_eur(total_min)}) cabe en el presupuesto del cliente "
                          f"({_eur(presupuesto)}); el alto ({_eur(total_max)}) lo supera.")
     return "bajo", f"Incluso el escenario bajo ({_eur(total_min)}) supera el presupuesto del cliente ({_eur(presupuesto)})."
+
+# Fallo 79: el 12 nov el cliente pidió 60.000–85.000 € para el arranque y «no pasar de 1.200 € – 1.500 € al mes» en
+# mantenimiento y nube; el informe solo comparaba el total con lo primero. Y el total cubría los 3–4 meses del MVP,
+# aunque el plazo era de 8–9 meses en total, sin decirlo.
+_MENSUAL = re.compile(r"\bal mes\b|\bmensual(?:es)?\b|/\s*mes\b|\bpor mes\b|\bcada mes\b|\ba month\b|\bper month\b|"
+                      r"\bmonthly\b|/\s*month\b", re.IGNORECASE)
+_MESES = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:(?:-|–|a|o|y|to|or)\s*(\d+(?:[.,]\d+)?)\s*)?"
+                    r"(mes(?:es)?|months?|años?|years?)\b", re.IGNORECASE)
+
+
+def _valor_del_caso(problem_case: dict | None, campo: str) -> str:
+    valor = ((problem_case or {}).get(campo) or {}).get("value")
+    return valor if isinstance(valor, str) and not es_valor_de_relleno(valor) else ""
+
+
+# Fallo 84: el 12 nov el encaje salía «Alto» porque comparaba el MVP (4 meses, 105.805 €) con los 120.000 € que el
+# cliente daba para todo el proyecto (10 meses). Si lo valorado es más corto que el plazo, el encaje es «Parcial» y dice
+# qué parte del presupuesto se lleva ya lo valorado.
+def _alcance_valorado(problem_case: dict | None) -> str:
+    """Fallo 84: cómo llama el cliente a lo que se valora: «el MVP», «el piloto», «la primera fase» o «lo valorado»."""
+    plazo = _normalize_text(_valor_del_caso(problem_case, "plazo_objetivo"))
+    if re.search(r"\bmvp\b", plazo):
+        return "el MVP"
+    if re.search(r"\bpilot", plazo):
+        return "el piloto"
+    if re.search(r"\b(?:fase 1|primera fase|phase 1|first phase)\b", plazo):
+        return "la primera fase"
+    return "lo valorado"
+
+
+def _encaje_parcial(total_min: float, total_max: float, presupuesto: int, meses_min: int, meses_max: int, plazo: int,
+                    problem_case: dict | None) -> tuple[str, str, str]:
+    """Fallo 84: nivel ('parcial', o 'bajo' si lo valorado ya no cabe), el titular y el motivo, cuando se valoran
+    menos meses que el plazo del cliente."""
+    alcance = _alcance_valorado(problem_case)
+    pct_min, pct_max = round(100 * total_min / presupuesto), round(100 * total_max / presupuesto)
+    pct = f"{pct_min} %" if pct_min == pct_max else f"{pct_min}–{pct_max} %"
+    meses = f"{meses_max}" if meses_min == meses_max else f"{meses_min}–{meses_max}"
+    parte = f"{alcance}, {meses} de {plazo} meses,"
+    if total_min > presupuesto:
+        return "bajo", f"Bajo: {parte} se lleva el {pct}", (
+            f"Solo {parte} ya supera el presupuesto del cliente ({_eur(presupuesto)}): se lleva el {pct}.")
+    return "parcial", f"Parcial: {parte} se lleva el {pct}", (
+        f"{alcance[0].upper()}{alcance[1:]}, {meses} de {plazo} meses, se lleva el {pct} del presupuesto del cliente "
+        f"({_eur(presupuesto)}). Los meses que faltan hasta los {plazo} del plazo no están valorados y tendrán que "
+        f"caber en el resto.")
+
+
+def _limite_mensual(problem_case: dict | None) -> tuple[float, float] | None:
+    """Fallo 79: el límite al mes que da el cliente en restriccion_presupuestaria (mínimo, máximo), o None."""
+    for trozo in re.split(r";|\.\s|\n", _valor_del_caso(problem_case, "restriccion_presupuestaria")):
+        importes = list(_IMPORTE_CLIENTE.finditer(trozo))
+        valores, fin, mensual = [], 0, False
+        for n, m in enumerate(importes):
+            antes = trozo[fin:m.start()]
+            despues = trozo[m.end():importes[n + 1].start() if n + 1 < len(importes) else len(trozo)]
+            # Es mensual si lleva la marca («1.500 €/mes»), si va justo antes («mensual … de 1.200 €») o justo después
+            # («1.200 € al mes»), o si cierra un rango que empieza con un importe mensual («1.200 € - 1.500 €»)
+            rango = n > 0 and re.fullmatch(r"\s*(?:-|–|a|to)\s*", antes)
+            mensual = bool(_MENSUAL.search(m.group(0)) or (not rango and _MENSUAL.search(antes))
+                           or re.match(r"\s*(?:" + _MENSUAL.pattern + ")", despues, re.IGNORECASE)
+                           or (rango and mensual))
+            if mensual:
+                valores += [v for q in _CANTIDAD_RE.findall(m.group(0)) if (v := _valor_cantidad(q))]
+            fin = m.end()
+        if valores:
+            return min(valores), max(valores)
+    return None
+
+
+def _meses_del_plazo(problem_case: dict | None) -> int:
+    """Fallo 79: los meses más largos que da el cliente en plazo_objetivo («MVP en 3-4 meses; todo en 8-9» → 9), o 0."""
+    maximo = 0.0
+    for m in _MESES.finditer(_valor_del_caso(problem_case, "plazo_objetivo")):
+        meses = float((m.group(2) or m.group(1)).replace(",", "."))
+        maximo = max(maximo, meses * 12 if m.group(3).lower().startswith(("a", "y")) else meses)
+    return int(-(-maximo // 1))
+
 
 # Bar colors reuse the template icon-section palette
 CATEGORIAS = {
@@ -482,7 +737,10 @@ def _cifra(valor: float) -> str:
 
 def _coste_en_proyecto(c: ComponenteCoste, meses: int) -> float:
     """Lo que cuesta un componente en `meses` meses: lo mensual, cada mes; lo anual, la parte proporcional de esos
-    meses; lo único, una vez."""
+    meses; lo único, una vez. Fallo 85: lo acumulativo (el lago de datos) crece cada mes con lo que entra: el mes k
+    se paga k veces lo de un mes, así que en `meses` meses son meses·(meses+1)/2."""
+    if c.periodicidad == "mensual" and c.acumulativo:
+        return c.importe_eur * meses * (meses + 1) / 2
     if c.periodicidad == "mensual":
         return c.importe_eur * meses
     if c.periodicidad == "anual":
@@ -499,7 +757,10 @@ PARTE_MAXIMA_AL_MES = 0.05
 
 
 def _coste_al_mes(c: ComponenteCoste, meses: int) -> float:
-    """Lo mensual, tal cual; lo anual, entre 12; lo que se paga una vez, repartido entre los meses del proyecto."""
+    """Lo mensual, tal cual; lo anual, entre 12; lo que se paga una vez, repartido entre los meses del proyecto.
+    Fallo 85: lo acumulativo, lo del último mes valorado (lo que queda funcionando)."""
+    if c.periodicidad == "mensual" and c.acumulativo:
+        return c.importe_eur * meses
     if c.periodicidad == "mensual":
         return c.importe_eur
     if c.periodicidad == "anual":
@@ -509,19 +770,35 @@ def _coste_al_mes(c: ComponenteCoste, meses: int) -> float:
 # Fallo 53: tabla de precios de los servicios cloud. El modelo elige la fila y da la cantidad de un mes en la unidad de
 # la fila (eventos, horas, GB…); el precio, el paquete en que se cobra («millón de eventos») y lo gratuito salen de
 # aquí. El 28 oct, Event Hubs salió a 0,3 €/mensaje × 720 millones = 216 M€/mes porque el precio era por millón.
-# Los precios se actualizan con bd/actualizar_precios.py (Azure Retail Prices API, en euros y sin clave).
+# Los precios se actualizan con bd/actualizar_precios.py (Azure Retail Prices API, en euros y sin clave; fallo 87: y la
+# Price List Bulk API de AWS, en dólares, con las SKU de bd/precios_aws.yaml).
 CSV_PRECIOS = Path(__file__).parent.parent / "bd" / "precios_cloud.csv"
+COSTES_YAML = Path(__file__).parent.parent / "data_structures" / "costes.yaml"
+
+
+def _cambio() -> dict:
+    """Fallo 85: el tipo de cambio fijo de data_structures/costes.yaml ({usd_por_eur, fecha, fuente}); 1 si no está."""
+    try:
+        datos = (yaml.safe_load(COSTES_YAML.read_text(encoding="utf-8")) or {}).get("cambio") or {}
+    except (OSError, yaml.YAMLError):
+        datos = {}
+    return {"usd_por_eur": float(datos.get("usd_por_eur") or 1.0), "fecha": str(datos.get("fecha") or ""),
+            "fuente": str(datos.get("fuente") or "")}
 
 
 def _cargar_precios() -> dict[str, dict]:
-    """Filas de bd/precios_cloud.csv por id. Una fila sin números válidos se salta y se avisa en el log."""
+    """Filas de bd/precios_cloud.csv por id. Una fila sin números válidos se salta y se avisa en el log. Fallo 87: una
+    fila en otra moneda (las de AWS, en dólares) se pasa a euros al leerla, con el tipo fijo de costes.yaml."""
     precios: dict[str, dict] = {}
     if not CSV_PRECIOS.exists():
         return precios
+    tipo = _cambio()["usd_por_eur"]
     with open(CSV_PRECIOS, encoding="utf-8-sig", newline="") as f:
         for fila in csv.DictReader(f, delimiter=";"):
             fila = {k.strip(): (v or "").strip() for k, v in fila.items() if k}
             try:
+                if fila.get("moneda") == "USD":  # fallo 87
+                    fila["precio_eur"] = float(fila["precio_origen"]) / tipo
                 fila.update(por_cada=float(fila["por_cada"]), precio_eur=float(fila["precio_eur"]),
                             gratis_al_mes=float(fila.get("gratis_al_mes") or 0))
             except (KeyError, ValueError):
@@ -548,22 +825,34 @@ def _valor_caso(problem_case: dict | None, campo: str) -> str:
     return "" if not isinstance(valor, str) or es_valor_de_relleno(valor) else valor
 
 
-def _tabla_precios(problem_case: dict | None, arquitectura: str) -> str:
-    """Fallo 53: las filas de la tabla que puede usar el modelo, en texto: las de los servicios que nombra la
-    arquitectura (columna «buscar») y, si se sabe la nube del cliente, solo las de esa nube. Así el prompt no empuja
-    servicios que la propuesta no trae (fallo 34). Vacío si no queda ninguna."""
+def _es_licencia(fila: dict) -> bool:
+    """Fallo 87: una fila que no es de ninguna nube (proveedor «Licencia», como Power BI) vale con cualquier nube."""
+    return _PROVEEDORES.get(_normalize_text(fila.get("proveedor", ""))) is None
+
+
+def _filas_precios(problem_case: dict | None, arquitectura: str) -> list[dict]:
+    """Fallo 53: las filas de la tabla que puede usar el modelo: las de los servicios que nombra la arquitectura
+    (columna «buscar») y, si se sabe la nube del cliente, solo las de esa nube. Así el prompt no empuja servicios que la
+    propuesta no trae (fallo 34). Fallo 87: las licencias (Power BI) valen con cualquier nube, y también en sus
+    servidores."""
     plataforma = (problem_case or {}).get("plataforma_objetivo")
-    if isinstance(plataforma, dict) and plataforma.get("despliegue") == "on_premises":
-        return ""  # fallo 70: en sus servidores no se pagan servicios de la nube
+    en_sus_servidores = isinstance(plataforma, dict) and plataforma.get("despliegue") == "on_premises"
 
     # Fallo 67: la plataforma objetivo, si el agente de plataforma la ha elegido; si no, la nube del cliente
     nube = _normalize_text(_valor_caso(problem_case, "plataforma_objetivo")
                            or _valor_caso(problem_case, "cloud_provider"))
     del_cliente = {p for clave, p in _PROVEEDORES.items() if clave in nube}
     texto = _normalize_text(arquitectura or "")
-    filas = [f for f in PRECIOS_CLOUD.values()
-             if (not del_cliente or _PROVEEDORES.get(_normalize_text(f.get("proveedor", ""))) in del_cliente)
-             and any(b and _normalize_text(b) in texto for b in f.get("buscar", "").split("|"))]
+    return [f for f in PRECIOS_CLOUD.values()
+            # fallo 70: en sus servidores no se pagan servicios de la nube, pero sí las licencias
+            if (_es_licencia(f) or (not en_sus_servidores and (
+                not del_cliente or _PROVEEDORES.get(_normalize_text(f.get("proveedor", ""))) in del_cliente)))
+            and any(b and _normalize_text(b) in texto for b in f.get("buscar", "").split("|"))]
+
+
+def _tabla_precios(problem_case: dict | None, arquitectura: str) -> str:
+    """Fallo 53: las filas de _filas_precios() en texto, para el prompt. Vacío si no queda ninguna."""
+    filas = _filas_precios(problem_case, arquitectura)
     if not filas:
         return ""
     lineas = ["id | servicio | concepto | unidades en | gratis al mes"]
@@ -578,24 +867,100 @@ def _fecha(texto: str) -> str:
     return f"{m.group(3)}/{m.group(2)}/{m.group(1)}" if m else (texto or "")
 
 
-def _con_precio_de_tabla(c: ComponenteCoste) -> ComponenteCoste:
+def _en_euros(c: ComponenteCoste, cambio: dict | None = None) -> ComponenteCoste:
+    """Fallo 85: un precio en dólares, pasado a euros con el tipo fijo del yaml (y dicho en la referencia)."""
+    if c.moneda != "USD" or c.tarifa:
+        return c
+    cambio = cambio or _cambio()
+    tipo = cambio["usd_por_eur"]
+    return c.model_copy(update={
+        "precio_unitario_eur": c.precio_unitario_eur / tipo, "moneda": "EUR",
+        "referencia": (f"{c.referencia.rstrip('. ')}. Precio en dólares ({_cifra(c.precio_unitario_eur)} $) pasado a "
+                       f"euros a {_cifra(tipo)} $/€ (BCE, {_fecha(cambio['fecha'])}).")})
+
+
+# Fallo 101: las filas que son una capacidad encendida todo el mes, con lo mínimo al mes de la más pequeña. El 17 nov,
+# el Eventhouse de Fabric salía a 150 €/h × 730 = 109.500 €/mes; una F2 todo el mes son 2 × 730 CU-hora
+_MINIMO_AL_MES = {"azure-fabric-capacidad-cu": (2 * 730, "una capacidad F2 encendida todo el mes")}
+
+
+def _sin_coste_propio(c: ComponenteCoste) -> bool:
+    """Fallo 101: el componente lleva una fila de la tabla a 0 € (Lake Formation: los permisos no se cobran)."""
+    fila = PRECIOS_CLOUD.get((c.tarifa or "").strip().lower())
+    return bool(fila) and not fila["precio_eur"]
+
+
+# Fallo 136: una fila sin coste propio que no vale aunque su nombre case: Entra ID P1 y P2 se pagan por usuario
+_NO_ES_ESTA_FILA = {"azure-entra-id-free": re.compile(r"\b(?:p1|p2|premium|governance|suite)\b")}
+
+
+def _con_fila_sin_coste(c: ComponenteCoste, problem_case: dict | None) -> ComponenteCoste:
+    """Fallo 101: un componente a 0 € sin fila que es un servicio sin coste propio de la tabla (de la nube del cliente)
+    la lleva, para que el informe diga qué se paga en vez de «por revisar». El 19 nov, Lake Formation salía así."""
+    if c.tarifa or c.importe_eur:
+        return c
+    con_maquina = _MAQUINA.search(_normalize_text(c.componente))  # fallo 90: la VM de la puerta de enlace sí se paga
+    nombre = _normalize_text(c.componente)
+    fila = next((f for f in _filas_precios(problem_case, c.componente) if not f["precio_eur"]
+                 and not (f["id"] == _FILA_PROGRAMA_PUERTA and con_maquina)
+                 and not (f["id"] in _NO_ES_ESTA_FILA and _NO_ES_ESTA_FILA[f["id"]].search(nombre))), None)
+    return _con_precio_de_tabla(c.model_copy(update={"tarifa": fila["id"], "unidades": 1})) if fila else c
+
+
+# Fallo 90: con Power BI y los datos en AWS, el programa de la puerta de enlace va «sin coste propio» (como Lake
+# Formation) y la VM Windows donde se instala lleva la fila de EC2 Windows. El 20 nov salieron «Microsoft Power BI
+# Gateway va a 0 €» y «Amazon EC2» con el precio del modelo: la arquitectura no decía «VM Windows» y la fila no llegó
+_FILA_PROGRAMA_PUERTA = "licencia-power-bi-gateway"
+_FILA_VM_PUERTA = "aws-ec2-windows-t3-medium"
+_MAQUINA = re.compile(r"\b(?:ec2|vm|maquina virtual|instancia|virtual machine)\b")
+
+
+def _con_fila_de_vm_windows(c: ComponenteCoste, problem_case: dict | None) -> ComponenteCoste:
+    """Fallo 90: la máquina de la puerta de enlace de Power BI sin fila (EC2, VM… con Windows o la puerta de enlace)
+    lleva la de EC2 Windows, si la nube del cliente es AWS y el uso va en horas."""
+    fila = PRECIOS_CLOUD.get(_FILA_VM_PUERTA)
+    if c.tarifa or not fila or not necesita_puerta_de_enlace(problem_case):
+        return c
+    texto = _normalize_text(f"{c.componente} {c.referencia}")
+    en_horas = _normalize_text(c.unidad).split()[:1] in (["hora"], ["horas"], ["hour"], ["hours"], ["hrs"])
+    if (not en_horas or not _MAQUINA.search(texto) or not re.search(r"\b(?:windows|gateway|puerta de enlace)\b", texto)
+            or fila not in _filas_precios(problem_case, PUERTA_DE_ENLACE)):  # solo con AWS
+        return c
+    logger.warning("%s: es la VM de la puerta de enlace de Power BI; se usa la fila %s", c.componente, fila["id"])
+    return _con_precio_de_tabla(c.model_copy(update={"tarifa": fila["id"]}))
+
+
+def _con_precio_de_tabla(c: ComponenteCoste, avisar: bool = True) -> ComponenteCoste:
     """Fallo 53: si el componente trae una fila de la tabla, su precio es el de la tabla. El modelo da la cantidad de
     un mes en la unidad de la fila (144.000.000 eventos); aquí se quita lo gratuito y se pasa al paquete en que se
     cobra (144 millones de eventos a 0,0246 €). Sin fila, o con un id que no está en la tabla, se queda como lo dio
-    el modelo, con `tarifa` vacía."""
+    el modelo, con `tarifa` vacía. Fallo 87: `avisar` es False si la nube del cliente no tiene filas en la tabla: ahí
+    un id desconocido no es un error que mirar (el 12 nov, con AWS, salieron 19 avisos)."""
     if not c.tarifa:
         return c
     fila = PRECIOS_CLOUD.get(c.tarifa.strip().lower())
     if fila is None:
-        logger.warning("Tarifa desconocida en costes: '%s' (%s); se usa el precio del modelo", c.tarifa, c.componente)
+        if avisar:
+            logger.warning("Tarifa desconocida en costes: '%s' (%s); se usa el precio del modelo", c.tarifa, c.componente)
         return c.model_copy(update={"tarifa": ""})
     cantidad = c.unidades
     gratis = fila["gratis_al_mes"]
     uso = f"Uso estimado al mes: {_cifra(cantidad)} (unidad: {fila['unidad']})" + (
         f", de los que {_cifra(gratis)} son gratis" if gratis else "")
+    dolares = ""  # fallo 87: las filas de AWS están en dólares y se pasan a euros al leerlas
+    if fila.get("moneda") == "USD" and fila.get("precio_origen"):
+        dolares = f"; {_cifra(float(fila['precio_origen']))} $ al cambio de {_cifra(_cambio()['usd_por_eur'])} $/€"
     referencia = (f"{c.referencia.rstrip('. ')}. {uso}. Precio de la tabla: {_cifra(fila['precio_eur'])} € por "
                   f"{fila['cobro'] or fila['unidad']} ({fila.get('fuente') or 'tabla de precios'}, "
-                  f"{_fecha(fila.get('fecha', ''))}).")
+                  f"{_fecha(fila.get('fecha', ''))}{dolares}).")
+    if not fila["precio_eur"]:  # fallo 101: una fila a 0 € es un servicio sin coste propio, y se dice qué se paga
+        referencia = (f"{c.referencia.rstrip('. ')}. Sin coste propio: {fila['concepto']} "
+                      f"({fila.get('fuente') or 'tabla de precios'}, {_fecha(fila.get('fecha', ''))}).")
+    minimo = _MINIMO_AL_MES.get(fila["id"])
+    if minimo and cantidad < minimo[0]:  # fallo 101: una capacidad está encendida todo el mes salvo que se pause
+        logger.warning("%s: %s %s al mes, menos que %s", c.componente, _cifra(cantidad), fila["unidad"], minimo[1])
+        referencia += (f" Ojo: {minimo[1]} son {_cifra(minimo[0])} {fila['unidad']} al mes; con menos, la capacidad "
+                       "tendría que estar en pausa el resto del tiempo.")
     nuevo = c.model_copy(update={
         "tarifa": fila["id"], "precio_unitario_eur": fila["precio_eur"],
         "unidades": max(cantidad - gratis, 0) / fila["por_cada"], "unidad": fila["cobro"] or fila["unidad"],
@@ -621,6 +986,19 @@ def _sin_periodos_repetidos(c: ComponenteCoste) -> ComponenteCoste:
         "unidades": 1,
         "referencia": f"{c.referencia.rstrip('. ')}. Se cuenta 1 {c.unidad} por periodo: el modelo había puesto "
                       f"{_cifra(c.unidades)}, los del proyecto, que ya se multiplican aparte."})
+
+# Fallo 119: solo crece cada mes lo que se paga por volumen guardado (GB o TB al mes)
+_UNIDAD_DE_ALMACENAMIENTO = re.compile(r"\b(?:[kmgtp]i?b|gigabytes?|terabytes?)\b")
+
+
+def _solo_crece_el_almacenamiento(c: ComponenteCoste) -> ComponenteCoste:
+    """Fallo 119: lo que se paga por horas (instancias, endpoints, shards…) no se acumula. El 21 nov, Timestream for
+    InfluxDB, por horas, salió «crece cada mes» y el coste del último mes llegó a 6.199 €."""
+    if not c.acumulativo or _UNIDAD_DE_ALMACENAMIENTO.search(_normalize_text(c.unidad)):
+        return c
+    logger.warning("%s: se paga por «%s», no por volumen guardado; no crece cada mes", c.componente, c.unidad)
+    return c.model_copy(update={"acumulativo": False})
+
 
 # Fallo 45 (C6): un componente a 0 € solo cuadra si el cliente ya lo tiene; lo demás se avisa
 _YA_LO_TIENE = ("ya lo tiene", "ya la tiene", "ya los tiene", "ya las tiene", "ya adquirid", "ya dispone",
@@ -648,17 +1026,64 @@ def _tecnologias_cliente(problem_case: dict | None) -> list[str] | None:
     # Un nombre de producto tiene pocas palabras: las frases largas («madurez baja en alumbrado público») no cuentan
     return sorted(t for t in trozos if len(t) >= 4 and len(t.split()) <= 4 and t not in _SOLO_NUBE | _GENERICOS)
 
-def _ya_lo_tiene(c: ComponenteCoste, tecnologias: list[str] | None = None) -> bool:
+# Fallo 136: el directorio de Microsoft. «Microsoft 365», «Azure AD», «Active Directory» o «directorio en Azure» en los
+# datos del cliente (también en las evidencias) son Entra ID: el 25 nov salía «Entra ID no está entre lo que usa»
+_ENTRA_ID = re.compile(r"\b(?:microsoft 365|office 365|m365|azure ad|azure active directory|active directory|entra id|"
+                       r"microsoft entra|directorio (?:de|en) azure)\b")
+
+
+def _trozos_cliente(problem_case: dict | None) -> list[str] | None:
+    """Fallo 136: lo que el cliente ya usa según sus datos, en trozos enteros aunque sean largos («sql server en local
+    para los tpv»), y «entra id» si usa el directorio de Microsoft. None si el caso no trae esos datos. Antes se tiraban
+    los trozos de más de 4 palabras, y Business Central y el SQL Server de los TPV no casaban."""
+    if not any(_valor_caso(problem_case, campo) for campo in _CAMPOS_TECNOLOGIA):
+        return None
+    trozos = inventario_mod.trozos_del_cliente(problem_case, _CAMPOS_TECNOLOGIA)
+    # Y cada parte entre comas con su paréntesis: «Power BI (20 licencias Pro)» es Power BI Pro
+    trozos += [t.strip() for campo in _CAMPOS_TECNOLOGIA
+               for t in re.split(r"[,;]", _normalize_text(_valor_caso(problem_case, campo))) if t.strip()]
+    datos = " ".join(_normalize_text(_valor_caso(problem_case, campo)) for campo in _CAMPOS_TECNOLOGIA + ("evidencias",))
+    return trozos + ["entra id"] if _ENTRA_ID.search(datos) else trozos
+
+
+def _ya_lo_tiene(c: ComponenteCoste, trozos: list[str] | None = None) -> bool:
     """Fallo 45: la referencia dice que el cliente ya lo tiene. Fallo 54: y, si hay datos del cliente, su nombre está
     entre lo que ya usa. El 28 oct, el modelo escribió «Ya lo tiene el cliente» en Event Hubs, Purview y Azure Monitor
-    para justificar un nivel gratuito, y ninguno estaba en el stack de Iberdrola."""
+    para justificar un nivel gratuito, y ninguno estaba en el stack de Iberdrola. Fallo 136: «está entre lo que usa» es
+    que todas las palabras de su nombre estén en un mismo trozo de sus datos (_trozos_cliente): «TPV SQL Server» casa
+    con «SQL Server en local para los TPV», y «Power BI Premium» no casa con «Power BI»."""
     texto = _normalize_text(f"{c.componente} {c.referencia}")
     if not any(frase in texto for frase in _YA_LO_TIENE):
         return False
-    if tecnologias is None:  # sin datos del cliente no se puede comprobar: vale lo que dice el modelo
+    if trozos is None or c._en_sus_datos:  # sin datos del cliente no se puede comprobar: vale lo que dice el modelo
         return True
-    nombre = _normalize_text(c.componente)
-    return any(t in nombre for t in tecnologias)
+    return inventario_mod.lo_tiene_el_cliente(c.componente, trozos)
+
+# Fallo 101: licencias que hacen falta además de las que el cliente ya tiene
+_MAS_LICENCIAS = re.compile(r"\b(?:adicional(?:es)?|mas licencias|nuevas licencias|nuevos usuarios|ampliac\w*|ampliar"
+                            r"|additional|more licen[cs]es|new users|upgrade|subir de nivel)\b")
+
+
+def _sin_licencias_que_ya_tiene(componentes: list[ComponenteCoste], tecnologias: list[str] | None
+                                ) -> list[ComponenteCoste]:
+    """Fallo 101: una licencia de algo que el cliente ya usa según sus datos no se suma, salvo que el texto diga que
+    hacen falta más (licencias adicionales, usuarios nuevos, un nivel superior). Queda a 0 € y «ya lo tiene el
+    cliente». El 19 nov, el cliente tenía Power BI en Microsoft 365, BI decía que no había coste de licencias y costes
+    sumaba 10 de Power BI Pro."""
+    if not tecnologias:
+        return componentes
+    salida = []
+    for c in componentes:
+        nombre = _normalize_text(c.componente)
+        if (c.categoria == "licencias" and c.importe_eur and any(t in nombre for t in tecnologias)
+                and not _MAS_LICENCIAS.search(_normalize_text(f"{c.componente} {c.referencia}"))):
+            logger.warning("%s: el cliente ya lo tiene según sus datos; no se suma", c.componente)
+            c = c.model_copy(update={"precio_unitario_eur": 0, "tarifa": "", "moneda": "EUR", "referencia": (
+                f"{c.referencia.rstrip('. ')}. Ya lo tiene el cliente (está en sus datos): no se suma.")})
+            c._en_sus_datos = True  # fallo 136: «Power BI Pro» con «Power BI» en sus datos sigue siendo suyo
+        salida.append(c)
+    return salida
+
 
 # Fallo 57: un importe (450.000 €, 115K€, €500, $20) y las palabras de un total propio
 _IMPORTE = re.compile(r"\d[\d.,]*\s*(?:k|m|mil|millones?)?\s*(?:€|eur\b|euros?\b|\$)|[€$]\s*\d", re.IGNORECASE)
@@ -691,15 +1116,66 @@ def _sin_valorar_presupuesto(texto: str) -> str:
                        quitadas)
     return "\n".join(lineas).strip()
 
+def _cruzar_con_inventario(componentes: list[ComponenteCoste], inventario: list[dict]
+                           ) -> tuple[list[ComponenteCoste], list[str], list[str]]:
+    """Fallo 88: cada componente con la fase de su servicio en el inventario, lo que el inventario trae y no está
+    valorado, y lo que se valora sin estar en el inventario (infraestructura y licencias)."""
+    con_fase = []
+    for c in componentes:
+        # La fila más parecida, no la primera: el 20 nov «AWS Glue Data Quality» tomaba la fase de «AWS Glue» (MVP)
+        base = inventario_mod._base(c.componente)
+        fila = max((f for f in inventario if inventario_mod.corresponde(f["servicio"], c.componente)), default=None,
+                   key=lambda f: difflib.SequenceMatcher(None, inventario_mod._base(f["servicio"]), base).ratio())
+        con_fase.append(c.model_copy(update={"fase": fila["fase"]}) if fila and fila["fase"] != c.fase else c)
+    sin_valorar = [f["servicio"] for f in inventario
+                   if not any(inventario_mod.corresponde(f["servicio"], c.componente) for c in componentes)]
+    fuera_de_lista = [c.componente for c in componentes if c.categoria in ("infraestructura", "licencias")
+                      and not any(inventario_mod.corresponde(f["servicio"], c.componente) for f in inventario)]
+    for nombre in sin_valorar:
+        logger.warning("[inventario] costes no valora %s, que está en el inventario de la arquitectura", nombre)
+    for nombre in fuera_de_lista:
+        logger.warning("[inventario] costes valora %s, que no está en el inventario de la arquitectura", nombre)
+    return con_fase, sin_valorar, fuera_de_lista
+
+
+def _equipo_por_fases(equipo: dict) -> str:
+    """Fallo 113: el texto de una fila del equipo en el desglose, con el desarrollo y la implantación dentro si los hay
+    («Equipo: 99.288 € · desarrollo 80.472 € (3 meses), implantación 18.816 € (1 mes)»). Mismas cifras que la sección
+    «Estimación de coste del equipo», que salen de _calcular_equipo. Desde el fallo 86, con MVP y resto, solo salía
+    el total de cada alcance."""
+    texto = f"Equipo: {_rango(equipo['total_min'], equipo['total_max'])}"
+    impl = equipo.get("meses_implantacion") or 0
+    if not impl:
+        return texto
+    meses_dev = _meses_txt(equipo["meses_min"] - impl, equipo["meses_max"] - impl)
+    return (f"{texto} · desarrollo {_rango(equipo['desarrollo_min'], equipo['desarrollo_max'])} ({meses_dev}), "
+            f"implantación {_eur(equipo['implantacion'])} ({_meses_txt(impl, impl)})")
+
+
 def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", equipo: dict | None = None,
-                        problem_case: dict | None = None) -> str:
+                        problem_case: dict | None = None, avisar_tarifas: bool = True,
+                        inventario: list[dict] | None = None, cifras: dict | None = None) -> str:
+    """cifras (fallo 132): si se pasa un dict, se rellena con las cifras del «Resumen ejecutivo» tal como salen en él
+    (total, MVP, lo que cuesta al mes lo que queda funcionando y los meses), para la pestaña Resumen del informe."""
     r = report.resumen_ejecutivo
     # Fallo 53: los componentes que están en la tabla de precios llevan su precio; el resto, el del modelo
-    componentes = [_con_precio_de_tabla(c) for c in report.componentes]
+    # Fallo 87: sin filas de la nube del cliente en la tabla, sin avisos de «Tarifa desconocida»
+    componentes = [_con_precio_de_tabla(c, avisar_tarifas) for c in report.componentes]
+    componentes = [_con_fila_de_vm_windows(c, problem_case) for c in componentes]  # fallo 90
+    cambio = _cambio()  # fallo 85: los precios en dólares, a euros con el tipo fijo del yaml
+    componentes = [_en_euros(c, cambio) for c in componentes]
+    componentes = [_con_fila_sin_coste(c, problem_case) for c in componentes]  # fallo 101
+    # Fallo 88: la fase de cada componente es la de su servicio en el inventario de la arquitectura
+    sin_valorar = fuera_de_lista = []
+    if inventario:
+        componentes, sin_valorar, fuera_de_lista = _cruzar_con_inventario(componentes, inventario)
     # Fallo 58: una cuota mensual o anual con los meses del proyecto como unidades se cuenta una vez por periodo
     componentes = [_sin_periodos_repetidos(c) for c in componentes]
+    componentes = [_solo_crece_el_almacenamiento(c) for c in componentes]  # fallo 119
     # Fallo 54: lo que el cliente ya usa, para comprobar los «ya lo tiene»
     tecnologias = _tecnologias_cliente(problem_case)
+    componentes = _sin_licencias_que_ya_tiene(componentes, tecnologias)  # fallo 101
+    trozos = _trozos_cliente(problem_case)  # fallo 136: para los «ya lo tiene»
 
     # Fallo 51 (C12): el modelo la escribe en markdown y con sangría; se quita la sangría y se convierte a HTML
     justificacion = _sin_valorar_presupuesto(textwrap.dedent(r.justificacion).strip())
@@ -711,49 +1187,128 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
           meses_min, meses_max = equipo["meses_min"], equipo["meses_max"]
     else:
           meses_min = meses_max = max(r.meses_proyecto, 1)
+    # Fallo 86: con el resto del proyecto, el total es el del proyecto completo (MVP + resto); lo que solo entra después
+    # del MVP se paga en los meses del resto
+    resto = (equipo or {}).get("resto")
+    mvp_min, mvp_max = meses_min, meses_max
+    if resto:
+        meses_min, meses_max = mvp_min + resto["meses_min"], mvp_max + resto["meses_max"]
     meses = f"{meses_min}" if meses_min == meses_max else f"{meses_min}–{meses_max}"
     meses_txt = f"{meses} {'mes' if meses_max == 1 else 'meses'}"
+
+    def en_proyecto(c: ComponenteCoste, alto: bool) -> float:
+        """Fallo 86: lo que cuesta un componente en todo lo valorado, desde su fase."""
+        if resto and c.fase == "proyecto_completo":
+            return _coste_en_proyecto(c, resto["meses_max"] if alto else resto["meses_min"])
+        return _coste_en_proyecto(c, meses_max if alto else meses_min)
 
      # Fallo 59: un componente que por sí solo cuesta más que todo el presupuesto del cliente tiene mal la cantidad o
     # la unidad; no se suma y se avisa. El 29 oct, Databricks SQL Serverless con 500.000 DBU-hora al mes (el modelo
     # había calculado 3.000) costaba 2,4 M€ y llevaba el total a 2,8 M€ con un presupuesto de 600.000 €
     fuera = [c for c in componentes
-             if r.presupuesto_cliente_max_eur > 0 and _coste_en_proyecto(c, meses_max) > r.presupuesto_cliente_max_eur]
+             if r.presupuesto_cliente_max_eur > 0 and en_proyecto(c, True) > r.presupuesto_cliente_max_eur]
     sumados = [c for c in componentes if not any(c is x for x in fuera)]
 
     por_categoria = {cat: [0.0, 0.0] for cat in CATEGORIAS}
     for c in sumados:
-        por_categoria[c.categoria][0] += _coste_en_proyecto(c, meses_min)
-        por_categoria[c.categoria][1] += _coste_en_proyecto(c, meses_max)
+        por_categoria[c.categoria][0] += en_proyecto(c, False)
+        por_categoria[c.categoria][1] += en_proyecto(c, True)
     base_min = sum(v[0] for v in por_categoria.values())
     base_max = sum(v[1] for v in por_categoria.values())
     contingencia = base_max * max(r.contingencia_pct, 0) / 100  # solo en el escenario alto
     sin_equipo_min, sin_equipo_max = base_min, base_max + contingencia
 
-    # Total = componentes (sin el equipo) + el equipo calculado en Python
-    equipo_min = equipo["total_min"] if equipo else 0
-    equipo_max = equipo["total_max"] if equipo else 0
+    # Total = componentes (sin el equipo) + el equipo calculado en Python (fallo 86: el del MVP y el del resto)
+    equipo_min = (equipo["total_min"] if equipo else 0) + (resto["total_min"] if resto else 0)
+    equipo_max = (equipo["total_max"] if equipo else 0) + (resto["total_max"] if resto else 0)
     total_min = sin_equipo_min + equipo_min
     total_max = sin_equipo_max + equipo_max
 
     # Fallo 42 (C16): lo que no tiene tarifa no está en el total, pero el encaje cuenta un mínimo por ello
     # (sus horas a la tarifa más baja de la tabla) y se marca como provisional
     equipo_dict = equipo or {}
-    no_sumados = equipo_dict.get("no_sumados") or []
-    falta_min, falta_max = equipo_dict.get("falta_min", 0), equipo_dict.get("falta_max", 0)
+    no_sumados = (equipo_dict.get("no_sumados") or []) + [f"{x} (resto del proyecto)" for x in
+                                                          (resto or {}).get("no_sumados") or []]
+    falta_min = equipo_dict.get("falta_min", 0) + (resto or {}).get("falta_min", 0)
+    falta_max = equipo_dict.get("falta_max", 0) + (resto or {}).get("falta_max", 0)
     presupuesto = r.presupuesto_cliente_max_eur
     nivel, motivo = _encaje_presupuesto(total_min + falta_min, total_max + falta_max, presupuesto)
+    titular = nivel.capitalize()
+    # Fallo 86: el MVP, con su equipo y lo que entra en él, y la parte del presupuesto que se lleva
+    mvp = None
+    if resto:
+        mvp_base_min = sum(_coste_en_proyecto(c, mvp_min) for c in sumados if c.fase == "mvp")
+        mvp_base_max = sum(_coste_en_proyecto(c, mvp_max) for c in sumados if c.fase == "mvp")
+        mvp = {"min": mvp_base_min + equipo_dict.get("total_min", 0),
+               "max": mvp_base_max * (1 + max(r.contingencia_pct, 0) / 100) + equipo_dict.get("total_max", 0),
+               "falta_min": equipo_dict.get("falta_min", 0), "falta_max": equipo_dict.get("falta_max", 0)}
+        if presupuesto > 0:
+            pct_min = round(100 * (mvp["min"] + mvp["falta_min"]) / presupuesto)
+            pct_max = round(100 * (mvp["max"] + mvp["falta_max"]) / presupuesto)
+            mvp["pct"] = f"{pct_min} %" if pct_min == pct_max else f"{pct_min}–{pct_max} %"
+            motivo += (f" El MVP ({_meses_txt(mvp_min, mvp_max)}) cuesta {_rango(mvp['min'], mvp['max'])}: el "
+                       f"{mvp['pct']} del presupuesto.")
+            titular += f": el proyecto completo, {meses_txt}; el MVP se lleva el {mvp['pct']}"
+    # Fallo 84: con menos meses valorados que el plazo del cliente, «Parcial» y la parte del presupuesto que se lleva
+    plazo_max = _meses_del_plazo(problem_case)
+    if presupuesto > 0 and 0 < meses_max < plazo_max:
+        nivel, titular, motivo = _encaje_parcial(total_min + falta_min, total_max + falta_max, presupuesto, meses_min,
+                                                 meses_max, plazo_max, problem_case)
     if falta_max and presupuesto > 0:
         # Fallo 55: con horas en la implantación, se dicen las de cada fase
         horas_dev, horas_impl = equipo_dict.get("horas_sin_tarifa", 0), equipo_dict.get("horas_sin_tarifa_impl", 0)
         horas = (f"{horas_dev} h/mes en el desarrollo y {horas_impl} h/mes en la implantación," if horas_dev and horas_impl
                  else f"{horas_impl} h/mes en la implantación," if horas_impl else f"{horas_dev} h/mes")
+        if resto and (resto.get("horas_sin_tarifa") or resto.get("horas_sin_tarifa_impl")):  # fallo 86
+            horas = "sus horas en el MVP y en el resto del proyecto,"
         motivo = (f"Contando al menos {_rango(falta_min, falta_max)} por lo que no tiene tarifa "
                   f"({horas} a {_cifra(equipo_dict['tarifa_minima'])} €/h, la tarifa "
                   f"más baja de la tabla), " + motivo[0].lower() + motivo[1:])
-    etiqueta_nivel = nivel.capitalize() + (" (provisional)" if no_sumados or fuera else "")  # fallo 59: o algo no se suma
+    etiqueta_nivel = titular + (" (provisional)" if no_sumados or fuera else "")  # fallo 59: o algo no se suma
     if not equipo:
         motivo += " Ojo: el total no incluye el equipo, que no se pudo calcular."
+
+    # Fallo 103: si el proyecto no cabe, también el equipo ajustado al presupuesto, por si el cliente lo da como tope.
+    # El techo del equipo es el presupuesto menos lo que no es equipo (escenario alto, con la contingencia); las horas
+    # de cada perfil bajan en proporción. El 19 nov, 11 perfiles llevaban el proyecto a 382.410 € con 120.000 €
+    ajuste_html = ""
+    if presupuesto > 0 and equipo and "modelo" in equipo and total_max + falta_max > presupuesto:
+        techo = presupuesto - sin_equipo_max
+        base = equipo_max + falta_max
+        if techo <= 0:
+            ajuste_html = (f"Ni con el equipo a cero cabe: lo que no es equipo ya cuesta {_eur(sin_equipo_max)}, por "
+                           f"encima del presupuesto del cliente ({_eur(presupuesto)}).")
+        elif base > 0 and (not resto or "modelo" in resto):
+            ajustado = _equipo_ajustado(equipo, techo / base)
+            equipo["ajustado"] = ajustado  # lo lee run_estimation_crew para la sección del equipo
+            aj_resto = ajustado.get("resto") or {}
+            aj_min = sin_equipo_min + ajustado["total_min"] + aj_resto.get("total_min", 0)
+            aj_max = sin_equipo_max + ajustado["total_max"] + aj_resto.get("total_max", 0)
+            aj_falta_min = ajustado["falta_min"] + aj_resto.get("falta_min", 0)
+            aj_falta_max = ajustado["falta_max"] + aj_resto.get("falta_max", 0)
+            aj_nivel = _encaje_presupuesto(aj_min + aj_falta_min, aj_max + aj_falta_max, presupuesto)[0]
+            aj_nivel += " (provisional)" if no_sumados or fuera else ""  # 103 (parte 2): como el encaje principal
+            ajuste_html = (
+                f"<strong>Equipo ajustado al presupuesto:</strong> si {_eur(presupuesto)} es un tope, las horas de "
+                f"cada perfil tienen que bajar al {int(100 * techo / base)} % de las propuestas (el detalle, en "
+                f"la sección del equipo). Equipo: "
+                f"{_rango(aj_min - sin_equipo_min, aj_max - sin_equipo_max)}; total: {_rango(aj_min, aj_max)}; "
+                f"encaje: {aj_nivel}. Son las mismas personas con menos horas, recortadas en proporción: revisa si "
+                f"así da para el alcance antes de presentarlo.")
+        if ajuste_html:
+            ajuste_html = f'<p style="color:var(--text);font-size:0.875rem;margin:0 0 0.5rem;">{ajuste_html}</p>'
+
+    # Fallo 79: lo que queda funcionando cada mes (infraestructura, licencias y soporte), frente al límite mensual
+    limite_mes = _limite_mensual(problem_case)
+    al_mes = sum(_coste_al_mes(c, meses_max) for c in sumados if c.periodicidad != "unico")
+    ya_tiene = [c.componente for c in componentes if not c.importe_eur and not c.tarifa and _ya_lo_tiene(c, trozos)]
+    if limite_mes:
+        motivo += (f" Al mes, lo que queda funcionando (infraestructura, licencias y soporte) cuesta unos {_eur(al_mes)}, "
+                   f"{'dentro del' if al_mes <= limite_mes[1] else 'por encima del'} límite mensual del cliente "
+                   f"({_rango(*limite_mes)}).")
+        if ya_tiene:
+            motivo += (f" No incluye lo que ya paga por {escape(_lista(ya_tiene))}: si su límite lo incluye, hay que "
+                       "sumarlo.")
 
     # Lo que no está en el total se avisa al lado del total y del encaje
     avisos = []
@@ -763,13 +1318,37 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
         avisos.append(f"Ojo: el total no incluye las horas de {escape('; '.join(no_sumados))}, porque no tienen "
                       f"tarifa en la tabla de la empresa. El coste real será mayor, así que el encaje es provisional.")
 
+    # Fallo 122: el 21 nov el equipo solo multiplicaba por más de dos el presupuesto del cliente y no se avisaba
+    equipo_bajo = equipo_min + falta_min
+    if presupuesto > 0 and equipo_bajo > presupuesto:
+        veces = f"{equipo_bajo / presupuesto:.1f}".replace(".", ",")
+        avisos.append(f"Ojo: solo el equipo ya cuesta al menos {_eur(equipo_bajo)}, {veces} veces el presupuesto del "
+                      f"cliente ({_eur(presupuesto)}). Revisa cuántos perfiles hacen falta y sus horas antes de "
+                      "presentarlo.")
+
+    # Fallo 79: el total cubre los meses que se valoran del equipo (el piloto o MVP), no un plazo más largo
+    if plazo_max > meses_max:
+        avisos.append(f"Ojo: el total cubre {meses_txt}, los que se han valorado del equipo. El cliente habla de un "
+                      f"plazo de hasta {plazo_max} meses: lo que va después no está valorado.")
+    if limite_mes and al_mes > limite_mes[1]:
+        avisos.append(f"Ojo: al mes, lo que queda funcionando cuesta unos {_eur(al_mes)}, por encima del límite "
+                      f"mensual del cliente ({_rango(*limite_mes)}).")
+        # Fallo 103: el 19 nov el soporte era justo el límite mensual (2.000 €) y con la infraestructura lo pasaba
+        soporte_mes = sum(_coste_al_mes(c, meses_max) for c in sumados
+                          if c.categoria == "mantenimiento" and c.periodicidad != "unico")
+        if soporte_mes:
+            cabe = limite_mes[1] - (al_mes - soporte_mes)
+            avisos[-1] += (f" Para no pasarlo, el soporte tendría que quedarse en unos {_eur(cabe)}/mes (ahora, "
+                           f"{_eur(soporte_mes)}/mes)." if cabe > 0 else
+                           " Ni sin el soporte cabe: la infraestructura y las licencias ya lo pasan.")
+
     def _en_gratuito(c: ComponenteCoste) -> bool:
         """Fallo 53: a 0 € porque el uso cabe en lo gratuito de su fila de la tabla."""
         return bool(c.tarifa) and (c._cantidad or 0) > 0
 
     # Fallo 54: un 0 € vale si cabe en lo gratuito de la tabla o si el cliente lo tiene de verdad (está en sus datos)
-    a_cero = [c for c in componentes if not c.importe_eur and not _en_gratuito(c)
-              and (c.tarifa or not _ya_lo_tiene(c, tecnologias))]
+    a_cero = [c for c in componentes if not c.importe_eur and not _en_gratuito(c) and not _sin_coste_propio(c)
+              and (c.tarifa or not _ya_lo_tiene(c, trozos))]  # fallo 101: lo sin coste propio no se avisa
     if a_cero:
         nombres = _lista([c.componente for c in a_cero])
         avisos.append(f"Ojo: {escape(nombres)} {'va' if len(a_cero) == 1 else 'van'} a 0 €, así que no suman nada al "
@@ -782,7 +1361,7 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
                            f"{'no está' if uno else 'no están'} entre lo que usa según sus datos.")
 
     if fuera:
-        nombres = _lista([f"{c.componente} ({_eur(_coste_en_proyecto(c, meses_max))} en {meses_txt})" for c in fuera])
+        nombres = _lista([f"{c.componente} ({_eur(en_proyecto(c, True))} en {meses_txt})" for c in fuera])
         uno = len(fuera) == 1
         avisos.append(f"Ojo: no se suma {escape(nombres)}: {'por sí solo supera' if uno else 'cada uno supera por sí solo'} "
                       f"el presupuesto del cliente ({_eur(presupuesto)}), así que la cantidad o la unidad están mal. "
@@ -808,6 +1387,14 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
     if not componentes:
         avisos.append("Ojo: el total no incluye infraestructura, licencias, formación ni soporte, porque el modelo "
                       "no ha valorado ningún componente de la propuesta.")
+    if sin_valorar:  # fallo 88
+        avisos.append(f"Ojo: el inventario de la arquitectura trae {escape(_lista(sin_valorar))}, que no "
+                      f"{'está valorado' if len(sin_valorar) == 1 else 'están valorados'}: el total no "
+                      f"{'lo' if len(sin_valorar) == 1 else 'los'} incluye.")
+    if fuera_de_lista:
+        avisos.append(f"Ojo: se valora {escape(_lista(fuera_de_lista))}, que no "
+                      f"{'está' if len(fuera_de_lista) == 1 else 'están'} en el inventario de la arquitectura: revisa "
+                      f"si hace falta.")
     aviso_html = "".join(
         f'<p style="color:#b45309;font-size:0.875rem;font-weight:600;margin:0 0 0.5rem;">{aviso}</p>' for aviso in avisos
     )
@@ -818,6 +1405,8 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
         "medio": ("60%",  "#b45309"),           # amber — matches template warm tones
         "alto":  ("100%", "var(--accent)"),     # template gold — clearly "good"
     }
+    if nivel == "parcial":  # fallo 84: ámbar, con la barra en la parte del plazo que se ha valorado (4 de 10 meses: 40 %)
+        confidence_map["parcial"] = (f"{round(100 * meses_max / max(plazo_max, 1))}%", "#b45309")
     conf_pct, conf_color = confidence_map.get(nivel, ("50%", "var(--muted)"))
 
     # Desglose: (etiqueta, texto, valor de la barra, color), con los importes calculados arriba
@@ -826,7 +1415,12 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
     if contingencia:
         filas.append((f"Contingencia ({r.contingencia_pct} %, solo escenario alto)", _eur(contingencia),
                       contingencia, "#64748b"))  # slate
-    if equipo and equipo.get("meses_implantacion"):
+    if resto:  # fallo 86: el equipo de cada alcance, con sus meses
+        filas.append((f"Equipo del MVP · {_meses_txt(mvp_min, mvp_max)}", _equipo_por_fases(equipo),
+                      equipo["total_max"], "#0f766e"))
+        filas.append((f"Equipo del resto del proyecto · {_meses_txt(resto['meses_min'], resto['meses_max'])}",
+                      _equipo_por_fases(resto), resto["total_max"], "#15803d"))
+    elif equipo and equipo.get("meses_implantacion"):
         # Fallo 43: el desarrollo y la implantación, cada uno con sus meses
         impl = equipo["meses_implantacion"]
         meses_dev = _meses_txt(equipo["meses_min"] - impl, equipo["meses_max"] - impl)
@@ -856,14 +1450,24 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
     cards_html = ""
     for c in componentes:
         categoria, color = CATEGORIAS[c.categoria]
-        en_proyecto = _rango(_coste_en_proyecto(c, meses_min), _coste_en_proyecto(c, meses_max))
+        coste_txt = _rango(en_proyecto(c, False), en_proyecto(c, True))
         if c.periodicidad == "anual":
-            en_proyecto += " (parte proporcional)"
+            coste_txt += " (parte proporcional)"
+        # Fallo 86: con dos alcances, desde cuál se paga y en cuántos meses
+        if resto and c.fase == "proyecto_completo":
+            cuando = f"Desde el fin del MVP · en {_meses_txt(resto['meses_min'], resto['meses_max'])}"
+        elif resto:
+            cuando = f"Desde el MVP · en {meses_txt}"
+        else:
+            cuando = f"En {meses_txt}"
         importe = f"{_cifra(c.importe_eur)} {_UNIDAD[c.periodicidad]}"
+        if c.acumulativo and c.periodicidad == "mensual":  # fallo 85
+            importe += " el primer mes (crece cada mes con lo que entra)"
         #Un componente a 0 € solo cuadra si el cliente ya lo tiene; lo demás se avisa
         if not c.importe_eur:
-            importe = ("0 € (cabe en el nivel gratuito)" if _en_gratuito(c)
-                       else "0 € (ya lo tiene el cliente)" if not c.tarifa and _ya_lo_tiene(c, tecnologias)
+            importe = ("0 € (sin coste propio)" if _sin_coste_propio(c)  # fallo 101
+                       else "0 € (cabe en el nivel gratuito)" if _en_gratuito(c)
+                       else "0 € (ya lo tiene el cliente)" if not c.tarifa and _ya_lo_tiene(c, trozos)
                        else '<span style="color:#b45309;">0 € (por revisar)</span>')
         elif any(c is x for x in fuera):  # fallo 59
             importe += ' <span style="color:#b45309;">(no se suma: revisar)</span>'
@@ -879,7 +1483,7 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
             f'<div style="font-size:1rem;font-weight:700;color:var(--text);">{importe}</div>'
             f'<div style="font-size:0.72rem;color:var(--muted);margin-top:2px;">'
             f'{_cifra(c.precio_unitario_eur)} €/{escape(c.unidad)} × {_cifra(c.unidades)} · {origen}</div>'
-            f'<div style="font-size:0.75rem;color:var(--text);margin-top:3px;">En {meses_txt}: {en_proyecto}</div>'
+            f'<div style="font-size:0.75rem;color:var(--text);margin-top:3px;">{cuando}: {coste_txt}</div>'
             f'<div style="font-size:0.7rem;color:var(--muted);margin-top:3px;opacity:0.75;">{escape(c.referencia)}</div>'
             f'<div style="font-size:0.7rem;color:var(--muted);opacity:0.5;">{categoria}</div>'
             f'</div>'
@@ -926,6 +1530,13 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
             f'</div></div>'
         )
 
+    if cifras is not None:  # fallo 132: las mismas variables que pinta el «Resumen ejecutivo» de abajo
+        cifras.update({
+            "total_etiqueta": ("Proyecto completo (equipo incluido)" if resto else "Coste total (equipo incluido)"
+                               if equipo else "Coste estimado (sin equipo)"),
+            "total": _rango(total_min, total_max), "meses": meses_txt,
+            "mvp": _rango(mvp["min"], mvp["max"]) if mvp else "", "al_mes": _eur(al_mes) if al_mes else ""})
+
     # Section label style matches .prose h4 from the template
     lbl = ('font-size:0.72rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;'
            'color:var(--muted);margin:0 0 0.875rem;padding-left:10px;border-left:3px solid var(--accent);')
@@ -941,15 +1552,26 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
         f'<div style="flex:1;min-width:140px;background:var(--surface);border:1px solid var(--border);'
         f'border-radius:9px;padding:1.1rem;text-align:center;box-shadow:var(--shadow);">'
         f'<div style="font-size:0.72rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">'
-        f'{"Coste total (equipo incluido)" if equipo else "Coste estimado (sin equipo)"}</div>'
+        f'{"Proyecto completo (equipo incluido)" if resto else "Coste total (equipo incluido)" if equipo else "Coste estimado (sin equipo)"}</div>'
         f'<div style="font-size:1.5rem;font-weight:700;color:var(--text);">'
         f'{_rango(total_min, total_max)}</div></div>'
         f'<div style="flex:1;min-width:140px;background:var(--surface);border:1px solid var(--border);'
         f'border-radius:9px;padding:1.1rem;text-align:center;box-shadow:var(--shadow);">'
         f'<div style="font-size:0.72rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Horizonte temporal</div>'
         f'<div style="font-size:1.5rem;font-weight:700;color:var(--text);">'
-        f'{meses_txt}</div></div>'
-        f'</div>'
+        f'{meses_txt}</div>'
+        + (f'<div style="font-size:0.78rem;color:var(--muted);">MVP: {_meses_txt(mvp_min, mvp_max)}</div>' if resto else "")
+        + '</div>'
+        # Fallo 86: el MVP, con su parte del presupuesto
+        + (f'<div style="flex:1;min-width:140px;background:var(--surface);border:1px solid var(--border);'
+           f'border-radius:9px;padding:1.1rem;text-align:center;box-shadow:var(--shadow);">'
+           f'<div style="font-size:0.72rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;'
+           f'margin-bottom:4px;">MVP (equipo incluido)</div>'
+           f'<div style="font-size:1.5rem;font-weight:700;color:var(--text);">{_rango(mvp["min"], mvp["max"])}</div>'
+           + (f'<div style="font-size:0.78rem;color:var(--muted);">el {mvp["pct"]} del presupuesto</div>'
+              if mvp.get("pct") else "")
+           + '</div>' if mvp else "")
+        + f'</div>'
         f'<div style="margin-bottom:0.875rem;">'
         f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">'
         f'<span style="font-size:0.82rem;color:var(--muted);">Encaje con el presupuesto</span>'
@@ -960,6 +1582,7 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
         f'</div></div>'
         f'{aviso_html}'
         f'<p style="color:var(--text);font-size:0.875rem;margin:0 0 0.5rem;">{motivo}</p>'
+        f'{ajuste_html}'  # fallo 103
         # La justificación la escribe el LLM sin conocer el equipo: se dice a qué cifras se refiere
         f'<p style="color:var(--muted);font-size:0.875rem;margin:0;font-style:italic;">'
         f'Infraestructura, licencias, formación y soporte ({_rango(sin_equipo_min, sin_equipo_max)}, '
@@ -1127,6 +1750,9 @@ def _plantilla_json(modelo: type[BaseModel]) -> str:
         extra = getattr(campo, "json_schema_extra", None)
         if isinstance(extra, dict) and extra.get("enum"):
             return "|".join(extra["enum"])
+        opciones = [a for a in get_args(tipo) if a is not type(None)] if get_origin(tipo) in (Union, UnionType) else []
+        if opciones:  # fallo 86: «EquipoDelResto | None» → su forma (puede ir null)
+            return valor(opciones[0])
         if get_origin(tipo) is Literal:
             return "|".join(get_args(tipo))
         if get_origin(tipo) is list:
@@ -1232,12 +1858,21 @@ def _leer_json(texto: str, modelo: type[BaseModel]) -> BaseModel:
     raise ValueError("no hay ningún objeto JSON en la respuesta")
 
 
-def _guardrail_json(modelo: type[BaseModel], tarea: str, reintentos: int = 1):
+def _plantilla_costes(con_tarifa: bool) -> str:
+    """Fallo 87: la forma del JSON de costes; sin el campo tarifa si no hay tabla de precios que ofrecer."""
+    plantilla = json.loads(_plantilla_json(CostEstimationReport))
+    if not con_tarifa:
+        for componente in plantilla["componentes"]:
+            componente.pop("tarifa", None)
+    return json.dumps(plantilla, ensure_ascii=False)
+
+
+def _guardrail_json(modelo: type[BaseModel], tarea: str, reintentos: int = 1, plantilla: str | None = None):
     """Guardrail de las tareas con salida estructurada (fallo 46). Si la respuesta no trae un JSON válido, CrewAI
     repite la tarea con el motivo. Tras `reintentos` repeticiones devuelve True con SIN_JSON: si el guardrail
     fallara otra vez, CrewAI lanzaría una excepción y se perdería el informe entero (como en _guardrail_perfiles)."""
     repetidas = 0
-    plantilla = _plantilla_json(modelo)
+    plantilla = plantilla or _plantilla_json(modelo)
     
 
     def comprobar(salida):
@@ -1298,6 +1933,7 @@ def run_estimation_crew(
     tools: list | None = None,
     problem_case: dict | None = None,
     componentes: str | None = None,
+    inventario: list[dict] | None = None,
 ) -> EstimationResult:
     """
     Ejecuta la crew de estimación de costos y perfiles de equipo.
@@ -1341,6 +1977,8 @@ def run_estimation_crew(
 
     tarifas = _cargar_tarifas()
     datos_cliente = f"{contexto_cliente(problem_case or {}, con_costes=True)}\n"
+    # Fallo 88: la lista cerrada de servicios de la arquitectura, con la fase de cada uno
+    lista_servicios = (f"\n{inventario_mod.para_agentes(inventario)}\n" if inventario else "")
 
     # --- Fase CrewAI: report writer + team builder (ambos sin tools) ---
     agent_data = agents_config.get("cost_estimation_agent", {})
@@ -1363,7 +2001,17 @@ def run_estimation_crew(
     )
 
     # Fallo 53: la tabla de precios de la empresa, con las filas de la nube del cliente
-    tabla_precios = _tabla_precios(problem_case, componentes or proposal_context)
+    # Fallo 90: con puerta de enlace de Power BI, sus filas (VM Windows y programa) van aunque el texto no las nombre así
+    texto_precios = (componentes or proposal_context) + (
+        f"\n{PUERTA_DE_ENLACE}; power bi gateway" if necesita_puerta_de_enlace(problem_case) else "")
+    tabla_precios = _tabla_precios(problem_case, texto_precios)
+    # Fallo 87: si la nube del cliente no tiene filas (el 12 nov, AWS), no se le piden tarifas de sus servicios y no se
+    # avisa de las desconocidas; si tampoco hay licencias que ofrecer, el JSON va sin el campo tarifa
+    filas_nube = [f for f in _filas_precios(problem_case, texto_precios) if not _es_licencia(f)]
+    plantilla_costes = _plantilla_costes(con_tarifa=bool(tabla_precios))
+    if tabla_precios and not filas_nube:
+        pricing_note += ("\nLa tabla de precios solo tiene las licencias de abajo: pon tarifa solo en ellas. Los "
+                         "servicios de la nube van con tarifa vacía y con tu precio unitario, tu unidad y tu periodicidad.")
     if tabla_precios:
         pricing_note += (
             "\nTabla de precios: para cada componente que sea uno de estos servicios, pon el id de su fila en tarifa y, "
@@ -1385,12 +2033,20 @@ def run_estimation_crew(
             f"{pricing_note}\n"
             "En componentes pon un elemento por cada servicio cloud, licencia, formación o soporte que aparezca en la "
             "arquitectura, sin dejarte ninguno, cada uno con su categoría, su precio unitario en euros (solo el número), "
+            # Fallo 88: exactamente los del inventario, cada uno desde su fase
+            + ("exactamente los del inventario de servicios de abajo (ni más ni menos, con su mismo nombre y la fase "
+               "que dice el inventario), además de la formación y el soporte, " if inventario else "") +
             "las unidades que se pagan en cada periodo, qué es una unidad y la periodicidad: mensual, anual o unico "
             "(si se paga una sola vez). No multipliques: el importe lo calcula el programa. Lo que se paga por uso "
             "(horas, GB, ejecuciones) va como mensual, con las unidades de un mes. "
             # Fallo 58: los meses del proyecto los pone el programa
             "Una cuota que se paga cada mes (soporte, una suscripción) va como mensual con las unidades que se pagan "
-            "en un mes, no con los meses del proyecto: el programa ya multiplica por los meses. Si un componente tiene partes con "
+            "en un mes, no con los meses del proyecto: el programa ya multiplica por los meses. "
+            # Fallo 123 (parte 1): el 21 nov el soporte ocupaba todo el límite mensual y la infraestructura iba aparte
+            + (f"El límite mensual del cliente ({_rango(*limite_mes)}) cubre el soporte y el consumo cloud juntos: el "
+               "soporte no puede ocupar todo el límite, tiene que dejar sitio a la infraestructura y las licencias de "
+               "cada mes. " if (limite_mes := _limite_mensual(problem_case)) else "") +
+            "Si un componente tiene partes con "
             "precios distintos, pon un elemento por parte. Si no tienes el precio exacto, da tu mejor estimación y di "
             "en referencia de dónde sale. "
             # Fallo 54: el 0 € por «ya lo tiene» se comprueba con sus datos; lo gratuito lo descuenta la tabla
@@ -1398,12 +2054,33 @@ def run_estimation_crew(
             "sus datos (escribe en referencia «Ya lo tiene el cliente»). No pongas 0 por el nivel gratuito: con tarifa, "
             "lo gratuito lo descuenta el programa; sin tarifa, pon el precio normal y di en referencia qué nivel "
             "gratuito podría aplicarse. "
+            # Fallo 101: el 19 nov sumó 10 licencias de Power BI Pro a un cliente que ya tenía Power BI
+            "No sumes licencias de lo que el cliente ya tiene según sus datos: ponlas a 0 con «Ya lo tiene el "
+            "cliente». Solo si hacen falta más de las que tiene, valora las que faltan y di en referencia que son "
+            "licencias adicionales y por qué. "
             "Que un servicio no tenga cuota no lo hace gratis: el cómputo, las ejecuciones o un endpoint se pagan por "
             "uso, así que estima el uso del piloto. "
+            # Fallo 85: el 12 nov, Rekognition en «tiempo real» se valoró a 20 h al mes, y S3 con 500 GB fijos
+            "Lo que va en tiempo real (un endpoint de inferencia, un modelo de visión, un clúster de streaming) se paga "
+            "todas las horas que está encendido: 730 al mes si va día y noche, o las de los turnos que diga el caso; "
+            "no lo valores por unas pocas horas de uso. Un dato que llega del ERP cada noche no es tiempo real. "
+            # Fallo 101: el 17 nov, el Eventhouse de Fabric salió a 150 €/h × 730 = 109.500 €/mes
+            "Una capacidad (Microsoft Fabric F2, F4…) está encendida 730 horas al mes salvo que se pause: con la fila "
+            "de CU-hora, una F2 todo el mes son 2 × 730 = 1.460 CU-hora; sus cargas (almacén, Eventhouse, informes) "
+            "gastan esa capacidad y no van como componentes aparte. "
+            "El almacenamiento que crece con lo que entra cada mes (el lago de datos) va con acumulativo true y, en "
+            "unidades, lo que entra en un mes: el programa suma lo que se va acumulando. "
+            "Si el precio público que conoces está en dólares, pon ese número y moneda USD, sin convertirlo: el "
+            "programa lo pasa a euros con un tipo fijo. "
             "El coste del equipo (desarrollo e implantación) se calcula aparte con las tarifas de la empresa: NO lo "
             "incluyas como componente. Los totales, el horizonte y el encaje con el presupuesto se calculan después a "
             "partir de tus importes. En meses_proyecto pon los meses del alcance que se presupuesta (el piloto, si lo "
-            "hay) según el plazo del cliente. En presupuesto_cliente_max_eur pon el máximo del presupuesto que "
+            "hay) según el plazo del cliente. "
+            # Fallo 86: lo de la fase 2 no se paga durante el MVP
+            "Si el cliente pide un MVP o piloto y después el proyecto completo, pon en fase desde cuándo se paga cada "
+            "componente: mvp si entra ya en el MVP, proyecto_completo si solo entra después (por ejemplo, lo que la "
+            "arquitectura deja para la fase 2). Si no hay MVP, todo va como mvp. "
+            "En presupuesto_cliente_max_eur pon el máximo del presupuesto que "
             "indica el caso del cliente, o 0 si no lo indica. Si incluyes una contingencia, usa un único porcentaje, "
             "el mismo en todo el informe: ponlo en contingencia_pct (0 si no hay) y no lo añadas como componente. "
             # Fallo 57: sin totales propios, que no cuadraban con las tarjetas
@@ -1417,8 +2094,11 @@ def run_estimation_crew(
             "tildes). Las opciones de categoria y periodicidad son claves fijas: van tal cual, sin tilde (formacion, "
             "unico), sea cual sea el idioma. Los importes, siempre en euros.\n"
             "Responde solo con un objeto JSON, sin texto antes ni después, con esta forma: "
-            f"{_plantilla_json(CostEstimationReport)}\n\n"
+            f"{plantilla_costes}\n\n"
             f"{datos_cliente}"
+            f"{regla_puerta_de_enlace(problem_case)}"  # fallo 90
+            f"{regla_integration_runtime(problem_case)}"  # fallo 105
+            f"{lista_servicios}"  # fallo 88
             "Arquitectura propuesta (componentes y volúmenes):\n"
             f"{componentes or proposal_context}"
         ),
@@ -1427,7 +2107,7 @@ def run_estimation_crew(
         name="costes",
         agent=report_writer_agent,
         # Fallo 46: sin output_pydantic, para no depender de las llamadas a herramienta; el JSON se valida aquí
-        guardrail=_guardrail_json(CostEstimationReport, "costes"),
+        guardrail=_guardrail_json(CostEstimationReport, "costes", plantilla=plantilla_costes),
         guardrail_max_retries=1,
     )
 
@@ -1435,16 +2115,32 @@ def run_estimation_crew(
     catalogo_perfiles = (
         "Nombra cada perfil con uno de estos, tal cual, porque son los que tienen tarifa en la empresa: "
         f"{', '.join(PERFILES_CON_TARIFA)}. Es un catálogo para elegir, no una lista que haya que cubrir. "
-        "Si hace falta trabajo de una persona que no encaja en ninguno (por ejemplo, la gestión del proyecto), dilo "
-        "aparte como función sin perfil en la tabla de tarifas, con sus horas al mes; no inventes un perfil para ella. "
+        "Si hace falta trabajo de una persona que no encaja en ninguno (por ejemplo, un experto en un programa concreto "
+        "del cliente), dilo aparte como función sin perfil en la tabla de tarifas, con sus horas al mes; no inventes un "
+        "perfil para ella. "
+        # Fallo 118: la gestión del proyecto tiene perfil; sus horas las decide el agente, no Python
+        + (f"La gestión del proyecto va con el perfil {PROJECT_MANAGER}, con ese nombre. Su dedicación no es fija: "
+           "decídela según el tipo de proyecto y cada fase, y justifícala. Por ejemplo, en una transferencia de "
+           "conocimiento tiene pocas horas al principio y más después; un arranque con muchas integraciones necesita "
+           "más al inicio. " if PROJECT_MANAGER else "") +
         "La formación, las licencias y los servicios no son funciones del equipo: se valoran en los costes. "
     ) if PERFILES_CON_TARIFA else ""
 
     team_building_task = Task(
         description=(
             "A partir de la propuesta de solución y de los datos del cliente, identifica los perfiles profesionales necesarios "
-            "para implementar lo que pide el cliente en el plazo que indica (el piloto, si lo hay), no la solución completa a largo plazo. "
-            "Incluye solo los perfiles imprescindibles para ese alcance y, para cada uno, sus responsabilidades clave, las "
+            "para implementar lo que pide el cliente en el plazo que indica. "
+            # Fallo 86: el MVP y el resto del proyecto, cada uno con sus perfiles
+            "Si el cliente pide un MVP o piloto y después el proyecto completo, hay dos alcances: el MVP y el resto del "
+            "proyecto (lo que va después del MVP). Di en cada perfil en qué alcance trabaja: «Alcance: MVP», «Alcance: "
+            "resto del proyecto» o «Alcance: MVP y resto del proyecto». Un perfil que solo hace falta para lo que va "
+            "después del MVP (por ejemplo, los de IA si la IA es de la fase 2) no va en el MVP. Si no hay MVP, hay un "
+            "solo alcance. "
+            # Fallo 103: el 19 nov salieron 11 perfiles para una empresa de 220 empleados con 2 técnicos de IT
+            "Ajusta el equipo al tamaño del cliente (tamaño de la empresa) y a su equipo técnico: en una empresa "
+            "pequeña o mediana, pocos perfiles, que cubran varias funciones y a dedicación parcial salvo que el "
+            "trabajo pida jornada completa. "
+            "Incluye solo los perfiles imprescindibles para cada alcance y, para cada uno, sus responsabilidades clave, las "
             "habilidades requeridas y si su dedicación es completa o parcial. "
             "Escribe un apartado por perfil, con su nombre como título y una lista debajo; no uses tablas. "
             "Distingue su dedicación en el desarrollo (construir la solución) y en la implantación (ponerla en "
@@ -1459,12 +2155,18 @@ def run_estimation_crew(
             "No des cifras de coste: el coste del equipo se calcula aparte con las tarifas de la empresa. "
             "Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).\n\n"
             f"{datos_cliente}"
+            # Fallo 88: los perfiles de cada alcance, para lo que entra en él
+            + (f"{lista_servicios}Pon perfiles solo para los servicios de cada alcance: los que van «solo después del "
+               "MVP» no necesitan perfiles en el MVP.\n" if inventario else "") +
             "Esta es la solución propuesta sobre la que debes identificar los perfiles profesionales necesarios:\n"
             f"{proposal_context}"
         ),
         expected_output="Los perfiles necesarios para el alcance pedido, con las responsabilidades, las habilidades y la dedicación (completa o parcial) de cada uno.",
         name="perfiles",
         agent=profiles_writer,
+        # Fallo 93: sin la salida de costes como contexto (CrewAI se la daba por ir detrás: unos 8.000 tokens de JSON
+        # que no usa; no da cifras). Lo que necesita, la propuesta y los datos del cliente, va en la descripción
+        context=[],
         # Fallo 40 (C14): si la descripción llega cortada, se repite una vez antes de pasar a la tarea del coste
         guardrail=_guardrail_perfiles() if PERFILES_CON_TARIFA else None,
         guardrail_max_retries=1,
@@ -1479,15 +2181,27 @@ def run_estimation_crew(
             "cada una una sola vez, con sus horas al mes en el desarrollo (horas_mes) y en la implantación "
             "(horas_mes_implantacion), como los perfiles; no pongas ahí formación, licencias ni servicios, que se "
             "valoran aparte. "
+            # Fallo 136: el trabajo del personal del cliente no es coste de Inetum
+            "Si una función la hace el personal del propio cliente (su equipo de IT, por ejemplo), termina su nombre "
+            "con «(equipo del cliente)»: no se presupuesta, se lista aparte como dedicación del cliente. "
             "Para cada perfil indica: su nombre exacto en la tabla de tarifas (primera columna), "
             "el nivel (Junior/Middle/Senior) y las horas al mes en el desarrollo (horas_mes) y en la implantación "
             "(horas_mes_implantacion), con 0 en la fase en la que no participe. 160 horas al mes es jornada completa: úsala solo para "
             "quien trabaje a tiempo completo en este alcance, y a los perfiles con dedicación parcial ponles las horas que les correspondan. "
+            # Fallo 118: la gestión del proyecto, con su perfil y las horas que justificó la tarea anterior
+            + (f"La gestión del proyecto va en perfiles como {PROJECT_MANAGER}, no en funciones_sin_tarifa, con las "
+               "horas de cada fase que justificó la tarea anterior. " if PROJECT_MANAGER else "") +
             # Fallo 49: los meses del piloto, y una implantación más corta que el plazo
             "Indica también cuántos meses trabajará el equipo en el alcance que se presupuesta (meses_min y meses_max): "
             "si el cliente pide un piloto, los meses del piloto, no los del despliegue completo. En meses_implantacion "
             "pon cuántos de esos meses, al final, son de implantación; antes tiene que quedar al menos un mes de "
             "desarrollo. "
+            # Fallo 86: el resto del proyecto, con su equipo y sus meses; el total lo suma el programa
+            "Si el cliente pide un MVP o piloto y después el proyecto completo, lo de arriba es el MVP (solo los perfiles "
+            "que trabajan en él), y en resto_del_proyecto pon el equipo de lo que va después: los perfiles que "
+            "trabajan en el resto del proyecto, con sus horas, y sus meses, que son solo los que van después del MVP "
+            "hasta el plazo del proyecto completo (con un MVP de 4 meses y el proyecto completo en 10, son 6). Si no "
+            "hay MVP, resto_del_proyecto es null. "
             # Fallo 61: con la implantación «después» del piloto, llegaban 0 meses de implantación con horas en ella
             "La implantación va dentro de esos meses, no después: si algún perfil tiene horas de implantación, "
             "meses_implantacion no puede ser 0. "
@@ -1507,26 +2221,38 @@ def run_estimation_crew(
         guardrail_max_retries=1,
     ) if team_costs_table else None
 
-    crew_tasks: list[Task] = [cost_report_task, team_building_task]
-    if team_cost_task:
-        crew_tasks.append(team_cost_task)
+    # Fallo 93: los costes van a la vez que perfiles → equipo. Ninguno usa lo que escribe el otro: costes lee la
+    # arquitectura y los datos del cliente; perfiles, la propuesta; equipo, los perfiles. El 12 nov, en secuencia,
+    # tardaron 150 + 117 + 26 s; a la vez, lo que tarde el más lento de los dos caminos.
+    equipo_tasks: list[Task] = [team_building_task] + ([team_cost_task] if team_cost_task else [])
+    crews = {
+        "costes": Crew(agents=[report_writer_agent], tasks=[cost_report_task], process=Process.sequential, cache=False),
+        "perfiles y equipo": Crew(agents=[profiles_writer] + ([team_builder] if team_cost_task else []),
+                                  tasks=equipo_tasks, process=Process.sequential, cache=False),
+    }
 
-    crew = Crew(
-        agents=[report_writer_agent, profiles_writer, team_builder],
-        tasks=crew_tasks,
-        process=Process.sequential,
-        cache=False,
-    )
-    
-    # Fallo 46: un fallo de la crew de costes no para el informe; lo que no llegue se avisa en su sección
-    try:
-        crew.kickoff()
-    except Exception as exc:
-        logger.error("[estimation_crew] La crew de costes falló con el modelo %s: %s", model_name, exc)
+    def lanzar(nombre: str) -> None:
+        # Fallo 46: un fallo de una crew no para el informe; lo que no llegue se avisa en su sección
+        try:
+            crews[nombre].kickoff()
+        except Exception as exc:
+            logger.error("[estimation_crew] La crew de %s falló (modelo de costes: %s): %s", nombre, model_name, exc)
+        progreso.avanzar(nombre[0].upper() + nombre[1:])  # fallo 94: desde el hilo solo se anota; lo pinta la sesión
+
+    with ThreadPoolExecutor(max_workers=len(crews), thread_name_prefix="costes") as hilos:
+        progreso.esperar([hilos.submit(lanzar, nombre) for nombre in crews])  # fallo 94: pinta mientras espera
 
     # Coste del equipo: el LLM elige perfiles, nivel, horas y meses; las cuentas se hacen aquí
     equipo_pydantic = _leer_salida(team_cost_task, EquipoEstimado) if team_cost_task else None
     equipo = _calcular_equipo(equipo_pydantic, tarifas) if equipo_pydantic else None
+    # Fallo 86: el equipo de lo que va después del MVP, calculado igual; el total del proyecto completo suma los dos
+    resto_pydantic = getattr(equipo_pydantic, "resto_del_proyecto", None)
+    if equipo and resto_pydantic and resto_pydantic.perfiles:
+        equipo["resto"] = _calcular_equipo(resto_pydantic, tarifas)
+        print(f"[estimation_crew] Resto del proyecto: {resto_pydantic.meses_min}–{resto_pydantic.meses_max} meses "
+              f"después del MVP, {len(resto_pydantic.perfiles)} perfiles")
+    elif equipo_pydantic:
+        print("[estimation_crew] Sin resto del proyecto: se valora un solo alcance")
     if equipo_pydantic:  # fallo 61: los meses y las fases tal como los dio el modelo, para revisar cada ejecución
         con_impl = sum(p.horas_mes_implantacion > 0 for p in equipo_pydantic.perfiles)
         print(f"[estimation_crew] Equipo: {equipo_pydantic.meses_min}–{equipo_pydantic.meses_max} meses, "
@@ -1537,8 +2263,11 @@ def run_estimation_crew(
 
     # Costes: el JSON ya validado por el guardrail; si no llegó, la sección lo avisa y el informe sigue
     report = _leer_salida(cost_report_task, CostEstimationReport)
+    cifras_costes: dict = {}
     if report:
-        cost_estimation = _format_cost_report(report, infracost_prices or "", equipo, problem_case)
+        cost_estimation = _format_cost_report(report, infracost_prices or "", equipo, problem_case,
+                                              avisar_tarifas=bool(filas_nube), inventario=inventario,
+                                              cifras=cifras_costes)  # fallo 132
     else:
         logger.error("[estimation_crew] Sin costes: el modelo %s no devolvió un JSON válido", model_name)
         cost_estimation = _aviso_sin_costes(model_name)
@@ -1561,10 +2290,23 @@ def run_estimation_crew(
                               "llegado cortada. La tabla de coste de abajo sí está completa.")
 
     if equipo:
-        team_profiles = team_profiles + "\n\n---\n\n## Estimación de Coste del Equipo\n\n" + equipo["texto"]
+        if equipo.get("resto"):  # fallo 86: una tabla por alcance
+            team_profiles = (team_profiles + "\n\n---\n\n## Estimación de Coste del Equipo\n\n### MVP\n\n"
+                             + equipo["texto"] + "\n\n### Resto del proyecto, después del MVP\n\n"
+                             + equipo["resto"]["texto"])
+        else:
+            team_profiles = team_profiles + "\n\n---\n\n## Estimación de Coste del Equipo\n\n" + equipo["texto"]
+        ajustado = equipo.get("ajustado")  # fallo 103: lo deja _format_cost_report si el proyecto no cabe
+        if ajustado:
+            team_profiles += (f"\n\n### Equipo ajustado al presupuesto\n\nSi el presupuesto del cliente es un tope, "
+                              f"las mismas personas con las horas al {int(100 * ajustado['factor'])} % de las "
+                              f"propuestas, recortadas en proporción (revisa si así da para el alcance):\n\n"
+                              + (f"#### MVP\n\n{ajustado['texto']}\n\n#### Resto del proyecto, después del MVP\n\n"
+                                 f"{ajustado['resto']['texto']}" if ajustado.get("resto") else ajustado["texto"]))
 
 
     return EstimationResult(
         cost_estimation=cost_estimation,
         team_profiles=team_profiles,
+        cifras_costes=cifras_costes,  # fallo 132
     )

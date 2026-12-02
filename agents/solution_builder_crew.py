@@ -1,16 +1,21 @@
+import logging
 import os
-from pathlib import Path
 
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
+import progreso
+from agents import inventario
 from agents.estimation_crew import run_estimation_crew
 from agents.proposal_crew import run_proposal_crew
-from utils import md_to_html, parse_html, sin_importes
+import re
+
+from utils import INFORME_GENERADO, html_del_informe, md_to_html, nota_servicios, parse_html, revisar_servicios, sin_importes
 
 load_dotenv(".env")
 
-SOLUTION_REPORT_PATH = Path("data_structures/solution_builder_report.html")
+SOLUTION_REPORT_PATH = INFORME_GENERADO  # fallo 116: el informe de la ejecución, no la plantilla
+logger = logging.getLogger("aidm")
 _SECTION_IDS = {
     "architecture":    "content-architecture",
     "governance":      "content-governance",
@@ -28,6 +33,8 @@ class SolutionResult(BaseModel):
     bi_visualization: str
     cost_estimation: str
     team_profiles: str
+    inventario: list[dict] = []  # fallo 88: lo lee el roadmap
+    cifras_costes: dict = {}  # fallo 132: las del «Resumen ejecutivo» de costes, para la pestaña Resumen
 
 
 def _inject_into_html(
@@ -39,17 +46,10 @@ def _inject_into_html(
     team_profiles_output: str,
 ) -> None:
     """
-    Lee el HTML de plantilla existente y reemplaza el contenido de cada
+    Lee el informe en curso (fallo 116: si aún no hay, la plantilla) y reemplaza el contenido de cada
     <div id="..."> con el output renderizado del agente correspondiente.
-    El fichero debe existir previamente; esta función nunca lo crea desde cero.
     """
-    if not SOLUTION_REPORT_PATH.exists():
-        raise FileNotFoundError(
-            f"El archivo HTML de plantilla no existe en {SOLUTION_REPORT_PATH}. "
-            "Asegúrate de que solution_builder_report.html esté presente antes de ejecutar este módulo."
-        )
-
-    html = SOLUTION_REPORT_PATH.read_text(encoding="utf-8")
+    html = html_del_informe(SOLUTION_REPORT_PATH)
     soup = parse_html(html)
 
     replacements = {
@@ -87,10 +87,23 @@ def propose_solution(
     try:
         # Gateway de modelos: cada agente pide su modelo (data_structures/modelos.yaml); aquí ya no se elige
         proposal = run_proposal_crew(structure_proposal, problem_case, chat_history)
+        progreso.avanzar("Propuesta: arquitectura, gobernanza, estrategia y visualización")  # fallo 94
+        # Fallo 88: el inventario de servicios del final de la arquitectura; en el informe va como tabla
+        arquitectura, filas = inventario.leer(proposal.architecture)
+        inventario.comprobar(filas, problem_case)
+        filas, nota_puerta = inventario.con_puerta_de_enlace(filas, problem_case, arquitectura)  # fallo 90
+        filas, nota_runtime = inventario.con_integration_runtime(filas, problem_case)  # fallo 105
+        if filas:
+            nota = (inventario.nota_sin_decidir(inventario.sin_decidir(arquitectura, filas))  # fallo 89
+                    + nota_puerta + nota_runtime)
+            proposal = proposal.model_copy(update={
+                "architecture": f"{nota}{arquitectura}\n\n{inventario.tabla(filas)}"})
         # Fallo 46: la tarea de costes solo necesita los componentes y sus volúmenes, que están en la arquitectura
         estimation = run_estimation_crew(proposal.as_combined_context(), problem_case=problem_case,
-                                         componentes=proposal.architecture)
+                                         componentes=proposal.architecture, inventario=filas)
     except RuntimeError as e:
+        # Fallo 117: el informe se queda sin propuesta; que el log diga por qué
+        logger.error("[propuesta] La propuesta no se ha podido generar: %s", str(e) or type(e).__name__)
         return str(e)
 
     # Fallo 44: los importes salen solo en la sección de costes, donde se suman en Python
@@ -98,6 +111,26 @@ def propose_solution(
         campo: sin_importes(getattr(proposal, campo), problem_case, campo)
         for campo in ("architecture", "governance", "data_ai_strategy", "bi_visualization")
     })
+    for campo in ("governance", "data_ai_strategy", "bi_visualization"):  # fallo 125: solo en el log
+        inventario.fases_que_no_cuadran(getattr(proposal, campo), filas, campo)
+    # Fallo 83: si una sección nombra un servicio que no está en la región o está retirado, lo dice el log y la sección
+    # lleva una nota visible al principio. La columna «Alternativa descartada» del inventario no cuenta: nombra justo lo
+    # que no se usa (el 20 nov marcaba seis servicios que el texto no proponía)
+    tabla_inv = inventario.tabla(filas) if filas else ""
+    tabla_sin_alternativas = inventario.tabla([{**f, "alternativa": ""} for f in filas]) if filas else ""
+
+    def _revisable(campo: str, texto: str) -> str:
+        return texto.replace(tabla_inv, tabla_sin_alternativas) if campo == "architecture" and tabla_inv else texto
+
+    proposal = proposal.model_copy(update={
+        campo: nota_servicios(revisar_servicios(_revisable(campo, getattr(proposal, campo)), problem_case, campo))
+        + getattr(proposal, campo)
+        for campo in ("architecture", "governance", "data_ai_strategy", "bi_visualization")
+    })
+    hallados = revisar_servicios(re.sub(r"<[^>]+>", " ", estimation.cost_estimation or ""), problem_case, "costes")
+    if hallados:
+        estimation = estimation.model_copy(update={
+            "cost_estimation": md_to_html(nota_servicios(hallados)) + estimation.cost_estimation})
 
     _inject_into_html(
         proposal.architecture,
@@ -111,4 +144,5 @@ def propose_solution(
     return SolutionResult(
         **proposal.model_dump(),
         **estimation.model_dump(),
+        inventario=filas,  # fallo 88
     ).model_dump()

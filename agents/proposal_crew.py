@@ -2,7 +2,19 @@ from crewai import Crew, Process, Task
 from pydantic import BaseModel
 import gateway
 
-from utils import _make_agent, _recent_chat_transcript, load_agents_config, contexto_cliente
+from agents import inventario
+from utils import (_make_agent, _recent_chat_transcript, load_agents_config, contexto_cliente, regla_integration_runtime,
+                   regla_puerta_de_enlace)
+
+
+# Fallo 85: el 12 nov, el informe llamaba «tiempo real» a los cuadros de ventas, que se cargan del ERP cada noche, y
+# la visión del embotellado iba «en tiempo real» con 20 h de inferencia al mes en los costes
+REGLA_TIEMPO_REAL = (
+    "Llama «tiempo real» solo a lo que llega en segundos o minutos (sensores, eventos). Un dato que viene del ERP cada "
+    "noche es diario o nocturno, no tiempo real, y lo que se muestre de él en un cuadro de mando también. Si algo va "
+    "en tiempo real (un endpoint de inferencia, un modelo de visión, un clúster), di cuántas horas está encendido: "
+    "todo el día o los turnos de la planta, porque es lo que se paga."
+)
 
 
 class ProposalResult(BaseModel):
@@ -48,9 +60,15 @@ def run_proposal_crew(
             f"- Propuesta de solución:\n{structure_proposal}\n"
             f"{contexto}"
             f"- Historial reciente:\n{transcript}\n"
-            "Ajusta la propuesta al tamaño del cliente y al alcance que pide: no añadas componentes que el caso no necesita y redactala acordemente"
+            "Ajusta la propuesta al tamaño del cliente y al alcance que pide: no añadas componentes que el caso no necesita y redactala acordemente\n"
+            f"{REGLA_TIEMPO_REAL}\n"  # fallo 85
+            f"{regla_puerta_de_enlace(problem_case)}"  # fallo 90: Power BI con los datos fuera de Azure
+            f"{regla_integration_runtime(problem_case)}"  # fallo 105: Data Factory con datos en sus servidores
+            f"{inventario.REGLA_ELEGIR}\n"  # fallo 89: una opción elegida por papel, sin «X o Y»
+            f"{inventario.INSTRUCCION}"  # fallo 88: la lista cerrada de servicios, que leen costes, equipo y roadmap
         ),
-        expected_output="Una propuesta de arquitectura justificada y proporcionada al cliente, con la siguiente estructura: Arquitectura Propuesta:\n (...). Sin dibujar ninguna tabla ni gráfico, solo texto.",
+        expected_output="Una propuesta de arquitectura justificada y proporcionada al cliente, con la siguiente estructura: Arquitectura Propuesta:\n (...). Sin dibujar ninguna tabla ni gráfico, solo texto, "
+                        f"y al final el bloque {inventario.TITULO}.",
         agent=architect,
     )
 
@@ -62,6 +80,7 @@ def run_proposal_crew(
             f"- Propuesta de solución:\n{structure_proposal}\n"
             f"{contexto}"
             f"- Historial reciente:\n{transcript}\n"
+            f"{inventario.REGLA_FASES}\n"  # fallo 125
         ),
         expected_output="Texto estructurado que describa la propuesta de gobernanza del dato y AI para el proyecto, incluyendo secciones claras, explicaciones comprensibles y justificación de las decisiones tomadas. Sin dibujar ninguna tabla ni gráfico, solo texto.",
         agent=data_governance,
@@ -80,7 +99,8 @@ def run_proposal_crew(
             "3. Roadmap técnico: por cada funcionalidad, qué fuentes de datos usará, qué tipo de análisis se aplicará "
             "y cómo se integrará en el trabajo diario del cliente. "
             "4. Valor de negocio: cómo contribuye cada funcionalidad a los KPIs del cliente (kpis_de_exito). "
-            "Si un KPI no se puede medir dentro del plazo pedido, dilo."
+            "Si un KPI no se puede medir dentro del plazo pedido, dilo. "
+            f"{inventario.REGLA_FASES}"  # fallo 125
         ),
         expected_output="Texto estructurado que describa la propuesta de estrategia de datos e AI para el proyecto, incluyendo secciones claras, explicaciones comprensibles y justificación de las decisiones tomadas. Sin dibujar ninguna tabla ni gráfico, solo texto.",
         agent=data_ai_strategist,
@@ -98,7 +118,8 @@ def run_proposal_crew(
             "márcalo como «Se asume». "
             "4. Herramienta: si el cliente ya tiene o prefiere una (herramienta_de_visualizacion), úsala y diseña con las "
             "licencias que tiene. Si alguna función necesita licencias que no tiene, dilo como coste por confirmar. "
-            "Si no tiene ninguna, recomienda una y explica por qué."
+            "Si no tiene ninguna, recomienda una y explica por qué. "
+            f"{inventario.REGLA_FASES}"  # fallo 125
         ),
         expected_output="Texto estructurado que describa la propuesta de estrategia de visualización de datos para el proyecto, incluyendo secciones claras, explicaciones comprensibles y justificación de las decisiones tomadas. Sin dibujar ninguna tabla ni gráfico, solo texto.",
         agent=bi_visualization_specialist,

@@ -16,13 +16,16 @@ gastado de los cupos gratuitos (precios y cupos, en el yaml). Con GRABAR_LLAMADA
 .env, además se guardan los prompts y las respuestas en pruebas_modelos/grabaciones/, para compararlos con
 pruebas_modelos/comparar.py. Llevan datos del cliente: esa carpeta no se sube.
 """
+import asyncio
 import json
+import logging
 import os
 import re
 import sys
 import threading
 import time
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # Fallo 66: nada de red al arrancar ni en cada ejecución. Van antes de importar LiteLLM y CrewAI, que los leen al cargarse.
@@ -74,9 +77,158 @@ def _escribir(linea: str) -> None:
     sys.stdout.flush()
 
 
-def modelos_de(tarea: str, config: dict | None = None) -> tuple[str, list[str]]:
+# --- Fallo 95: un modelo que no está en el plan del proveedor se salta ---
+# El 14 nov, Mistral Large 4 contestó 403 «This model is not available in your subscription tier» (tier_not_allowed)
+# en las 7 llamadas de redacción; LiteLLM reintentó cada una dos veces antes de pasar a Gemini. Ese error no se arregla
+# repitiendo: no se reintenta, el modelo se salta durante el resto del proceso y el log lo dice una sola vez.
+_FUERA_DEL_PLAN = re.compile(r"tier_not_allowed|not available in your subscription tier|billing_no_api_budget_configured|You need a subscription|payment method is required", re.IGNORECASE)
+_saltados: dict[str, str] = {}  # modelo → por qué se salta
+_bloqueo_saltados = threading.Lock()
+
+
+def fuera_del_plan(error) -> bool:
+    return bool(_FUERA_DEL_PLAN.search(str(error)))
+
+
+def _saltar(modelo, error) -> None:
+    """Fallo 95: apunta el modelo como fuera del plan y lo dice en el log, solo la primera vez."""
+    modelo = str(modelo or "")
+    if not modelo:
+        return
+    with _bloqueo_saltados:
+        if modelo in _saltados:
+            return
+        _saltados[modelo] = "403 tier_not_allowed"
+    _escribir(f"[gateway] {modelo} no está en el plan de su proveedor (403 tier_not_allowed: «not available in your "
+              "subscription tier»): no se reintenta y se salta durante el resto del proceso")
+
+
+# --- Fallo 100: el 503 y el 429 por minuto de Gemini no se reintentan en el mismo modelo ---
+# El 17 nov, 3.6 Flash dio 503 («high demand») desde las 09:27. LiteLLM reintentó cada llamada 2 veces en el mismo
+# modelo (3 peticiones por llamada), el cupo del día se acabó a las 09:32 sin una respuesta buena, y el limitador del 96,
+# que cuenta una petición por llamada, no llegaba a todas: salieron también 429 por minuto. Ninguno de los dos se arregla
+# repitiendo en el momento: la llamada pasa a la reserva sin reintentar y, con el 503, el modelo se aparta unos minutos
+# («apartar_minutos» en el yaml; 5 si no lo dice) para que las siguientes llamadas ni lo prueben.
+_SOBRECARGA = re.compile(r"\b503\b|UNAVAILABLE|high demand|ServiceUnavailable|overloaded", re.IGNORECASE)
+_LIMITE_POR_MINUTO = re.compile(r"PerMinute|per minute", re.IGNORECASE)
+APARTAR_MINUTOS = 5
+_apartados: dict[str, float] = {}  # modelo → hora (time.monotonic) hasta la que se aparta
+_bloqueo_apartados = threading.Lock()
+
+
+def motivo_sin_reintento(modelo, error) -> str:
+    """Fallo 100: «503 (alta demanda)» o «429 por minuto» si el error es de un modelo de Gemini y no se arregla
+    repitiendo en el mismo modelo; "" en cualquier otro caso (esos siguen con los reintentos del yaml). El 429 del
+    cupo diario no entra aquí: lo trata el fallo 92."""
+    texto, codigo = str(error), getattr(error, "status_code", None)
+    es_429 = codigo == 429 or re.search(r"\b429\b|RESOURCE_EXHAUSTED|RateLimit", texto, re.IGNORECASE)
+    # Fallo 112: el 18 nov, ministral dio 429 en el discovery y LiteLLM lo reintentó 3 veces (unos 8 s) antes de pasar a
+    # Flash-Lite, que respondió igualmente. Un 429 de Mistral pasa a la reserva sin reintentar.
+    if str(modelo or "").startswith("mistral/"):
+        return "429 (límite de velocidad)" if es_429 else ""
+    if not str(modelo or "").startswith("gemini/"):
+        return ""
+    if codigo == 503 or _SOBRECARGA.search(texto):
+        return "503 (alta demanda)"
+    if es_429 and _LIMITE_POR_MINUTO.search(texto) and not _CUPO_DIARIO.search(texto):
+        return "429 por minuto"
+    return ""
+
+
+def _minutos_apartado(modelo, config: dict | None = None) -> float:
+    """Los minutos que se aparta un modelo tras un 503: los del yaml (los suyos o los de su proveedor) o 5."""
+    config = config if config is not None else _config()
+    proveedor = str(modelo).partition("/")[0]
+    reglas = {**((config.get("proveedores") or {}).get(proveedor) or {}),
+              **((config.get("modelos") or {}).get(str(modelo)) or {})}
+    try:
+        return float(reglas.get("apartar_minutos", APARTAR_MINUTOS))
+    except (TypeError, ValueError):
+        return float(APARTAR_MINUTOS)
+
+
+def _apartados_vigentes(ahora: float | None = None) -> set[str]:
+    """Los modelos apartados por un 503 que aún no han cumplido su tiempo."""
+    ahora = time.monotonic() if ahora is None else ahora
+    with _bloqueo_apartados:
+        for m in [m for m, hasta in _apartados.items() if hasta <= ahora]:
+            del _apartados[m]
+        return set(_apartados)
+
+
+def sin_reintentar(modelo, error, ahora: float | None = None) -> bool:
+    """Fallo 100: True si el error es de los que no se reintentan en el mismo modelo (503 o 429 por minuto de
+    Gemini). Con el 503, además, aparta el modelo unos minutos, y el log lo dice una sola vez por apartado."""
+    motivo = motivo_sin_reintento(modelo, error)
+    if not motivo:
+        return False
+    modelo, minutos = str(modelo), 0.0
+    nuevo = True
+    if motivo.startswith("503"):
+        try:
+            minutos = _minutos_apartado(modelo)
+        except Exception:
+            minutos = float(APARTAR_MINUTOS)
+        ahora = time.monotonic() if ahora is None else ahora
+        with _bloqueo_apartados:
+            nuevo = _apartados.get(modelo, 0.0) <= ahora
+            _apartados[modelo] = max(_apartados.get(modelo, 0.0), ahora + minutos * 60)
+    if nuevo:
+        aparte = f"; se aparta {minutos:g} minutos".replace(".", ",") if minutos > 0 else ""
+        _escribir(f"[gateway] {modelo} dio {motivo}: no se reintenta en el mismo modelo{aparte}")
+    return True
+
+
+def _fuera_de_juego() -> set[str]:
+    """Fallo 95: los modelos fuera del plan. Fallo 99: y los de Gemini con el cupo del día agotado, hasta las 09:00. El
+    16 nov, con gemini-3.6-flash agotado, cada llamada lo seguía probando primero y el limitador del 96 hacía esperar
+    hasta 90 s a las fases del roadmap por un hueco de ese modelo."""
+    try:
+        agotados = {m for m, n, limite, agotado in cupos_gemini() if agotado or n >= limite}
+    except Exception:
+        agotados = set()
+    for modelo in agotados:
+        _avisar_agotado(modelo)
+    return set(_saltados) | agotados | _apartados_vigentes()  # fallo 100: y los apartados por un 503
+
+
+_avisados_agotados: set[str] = set()
+
+
+def _avisar_agotado(modelo: str) -> None:
+    """Fallo 99: una sola línea en el log por modelo agotado."""
+    with _bloqueo_saltados:
+        if modelo in _avisados_agotados:
+            return
+        _avisados_agotados.add(modelo)
+    _, reinicio = _cupo_gemini()
+    _escribir(f"[gateway] {modelo} ha agotado el cupo del día: se salta hasta las {reinicio}, sin esperar turno")
+
+
+def _sin_saltados(kwargs: dict) -> dict:
+    """Fallo 95: la llamada sin los modelos saltados; si el primero lo está, va la primera reserva que no lo esté, con
+    sus reglas. Si lo están todos, la llamada se queda como está y el error se verá. Fallo 99: también sin los que han
+    agotado el cupo del día."""
+    fuera = _fuera_de_juego()
+    if not fuera:
+        return kwargs
+    reservas = [r if isinstance(r, dict) else {"model": str(r)} for r in kwargs.get("fallbacks") or []]
+    quedan = [r for r in reservas if str(r.get("model")) not in fuera]
+    if str(kwargs.get("model", "")) not in fuera:
+        return {**kwargs, "fallbacks": quedan} if len(quedan) != len(reservas) else kwargs
+    if not quedan:
+        return kwargs
+    nuevos = {k: v for k, v in kwargs.items() if k not in ("num_retries", "timeout", "max_tokens", "fallbacks")}
+    nuevos.update(quedan[0])
+    if quedan[1:]:
+        nuevos["fallbacks"] = quedan[1:]
+    return nuevos
+
+
+def modelos_de(tarea: str, config: dict | None = None, con_saltados: bool = False) -> tuple[str, list[str]]:
     """El perfil de la tarea y su lista de modelos, con MODELO_<TAREA> delante si está en el .env. Una tarea que no
-    está en el yaml usa el perfil de «por_defecto»; un «perfil» con «/» se toma como un modelo suelto."""
+    está en el yaml usa el perfil de «por_defecto»; un «perfil» con «/» se toma como un modelo suelto. Fallo 95: sin
+    los modelos que el proveedor ha dicho que no están en el plan (salvo que no quede ninguno)."""
     config = config if config is not None else _config()
     perfiles, tareas = config.get("perfiles") or {}, config.get("tareas") or {}
     if tarea not in tareas:
@@ -87,7 +239,10 @@ def modelos_de(tarea: str, config: dict | None = None) -> tuple[str, list[str]]:
     propio = os.getenv(f"MODELO_{tarea.upper()}", "").strip()
     if propio:
         lista = [propio] + [m for m in lista if m != propio]
-    return perfil, lista
+    if con_saltados:
+        return perfil, lista
+    fuera = _fuera_de_juego()  # fallo 99: también los agotados del día
+    return perfil, [m for m in lista if m not in fuera] or lista
 
 
 def modelo(tarea: str) -> ModeloDeTarea:
@@ -98,7 +253,10 @@ def modelo(tarea: str) -> ModeloDeTarea:
         return ModeloDeTarea("", tarea)
     origen = f"MODELO_{tarea.upper()} del .env" if os.getenv(f"MODELO_{tarea.upper()}", "").strip() else f"perfil {perfil}"
     reservas = f"; reservas: {', '.join(lista[1:])}" if lista[1:] else ""
-    _escribir(f"[gateway] {tarea}: {lista[0]} ({origen}{reservas})")
+    saltados = [m for m in modelos_de(tarea, con_saltados=True)[1] if m not in lista]  # fallos 95 y 99
+    saltados = ("; se salta " + ", ".join(f"{m} ({'fuera del plan' if m in _saltados else 'apartado por 503' if m in _apartados_vigentes() else 'sin cupo hoy'})"
+                                          for m in saltados)) if saltados else ""
+    _escribir(f"[gateway] {tarea}: {lista[0]} ({origen}{reservas}{saltados})")
     return ModeloDeTarea(lista[0], tarea, tuple(lista[1:]))
 
 
@@ -131,9 +289,10 @@ def parametros(model_name: str, **extra) -> dict:
     return {**params, **extra}
 
 
-def build_llm(model_name: str):
-    """LLM para CrewAI con las reglas del modelo, sus reservas y su tarea."""
-    params = parametros(model_name)
+def build_llm(model_name: str, **extra):
+    """LLM para CrewAI con las reglas del modelo, sus reservas y su tarea. `extra` (fallo 132: max_tokens) manda sobre
+    las reglas del primer modelo; las reservas siguen con las suyas."""
+    params = parametros(model_name, **extra)
     if str(model_name).startswith("gemini/"):
         # Gemini también por LiteLLM: el cliente nativo de CrewAI no admite reservas y pide instalar google-genai
         params["provider"] = "litellm"
@@ -184,6 +343,128 @@ def _registrar(tarea: str, modelo_usado: str, mensajes, respuesta: str, uso: dic
         with open(_archivo, "a", encoding="utf-8") as f:
             f.write(json.dumps(registro, ensure_ascii=False, default=str) + "\n")
 
+
+
+# --- Fallo 92: las peticiones de hoy a cada modelo de Gemini, entre ejecuciones ---
+# El plan gratuito da 20 al día por modelo, y el 12 nov se acabaron a mitad del roadmap sin que el log lo anunciara:
+# cada ejecución gasta unas 10. Se cuentan las respuestas de Gemini (no las simuladas de los tests) y, si Google
+# contesta que no queda cupo (RESOURCE_EXHAUSTED), el modelo queda agotado hasta el reinicio.
+CUPOS_PATH = Path("data_structures/cupos_gemini.json")
+_bloqueo_cupos = threading.Lock()
+_SIN_CUPO = re.compile(r"RESOURCE_EXHAUSTED|free_tier_requests|exceeded your current quota", re.IGNORECASE)
+# Fallo 92 (16 nov): el 14 nov, un 429 por minuto (quotaId GenerateRequestsPerMinutePerProjectPerModel-FreeTier, 5 por
+# minuto) dejó Gemini «agotado hasta las 09:00 (15 de 20)» cuando quedaban 5. Solo el cupo diario (quotaId …PerDay…,
+# «requests per day limit») lo deja agotado; el de por minuto lo espera el limitador del fallo 96.
+_CUPO_DIARIO = re.compile(r"PerDay|per day limit", re.IGNORECASE)
+
+
+def sin_cupo_diario(error) -> bool:
+    """Fallo 92: el error es el del cupo diario de Gemini, no el de por minuto (ni otro 429)."""
+    texto = str(error)
+    return bool(_SIN_CUPO.search(texto) and _CUPO_DIARIO.search(texto))
+
+
+def _cupo_gemini(config: dict | None = None) -> tuple[int, str]:
+    cupo = ((config if config is not None else _config()).get("cupos") or {}).get("gemini") or {}
+    return int(cupo.get("peticiones_dia") or 0), str(cupo.get("reinicio") or "09:00")
+
+
+def _dia_de_cupo(reinicio: str, ahora: datetime | None = None) -> str:
+    """El día del cupo: el de hoy desde la hora de reinicio; antes, el de ayer (a las 08:59 aún cuenta el de ayer)."""
+    ahora = ahora or datetime.now()
+    hora, _, minuto = reinicio.partition(":")
+    corte = ahora.replace(hour=int(hora), minute=int(minuto or 0), second=0, microsecond=0)
+    return (ahora.date() if ahora >= corte else ahora.date() - timedelta(days=1)).isoformat()
+
+
+def _leer_cupos(reinicio: str, ahora: datetime | None = None) -> dict:
+    """Los contadores del día de cupo; si el archivo es de otro día (o no está o no se lee), empiezan de cero."""
+    dia = _dia_de_cupo(reinicio, ahora)
+    try:
+        datos = json.loads(CUPOS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        datos = {}
+    if not isinstance(datos, dict) or datos.get("dia") != dia or not isinstance(datos.get("modelos"), dict):
+        datos = {"dia": dia, "modelos": {}}
+    return datos
+
+
+def _anotar_gemini(modelo: str, agotado: bool = False, ahora: datetime | None = None) -> None:
+    """Una petición más a un modelo de Gemini, o (agotado) el aviso de Google de que no queda cupo hoy."""
+    if not str(modelo).startswith("gemini/"):
+        return
+    try:
+        _, reinicio = _cupo_gemini()
+        with _bloqueo_cupos:
+            datos = _leer_cupos(reinicio, ahora)
+            cuenta = datos["modelos"].setdefault(str(modelo), {"peticiones": 0, "agotado": False})
+            if agotado:
+                cuenta["agotado"] = True
+            else:
+                cuenta["peticiones"] = int(cuenta.get("peticiones", 0)) + 1
+            CUPOS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            CUPOS_PATH.write_text(json.dumps(datos, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        pass  # el contador nunca puede romper una llamada
+
+
+def cupos_gemini(config: dict | None = None, ahora: datetime | None = None) -> list[tuple[str, int, int, bool]]:
+    """(modelo, peticiones de hoy, límite, agotado) de cada modelo de Gemini del yaml y de los que ya se han usado hoy."""
+    config = config if config is not None else _config()
+    limite, reinicio = _cupo_gemini(config)
+    if not limite:
+        return []
+    with _bloqueo_cupos:
+        usados = _leer_cupos(reinicio, ahora)["modelos"]
+    del_yaml = [_resolver(m) for lista in (config.get("perfiles") or {}).values() for m in lista or []]
+    modelos = list(dict.fromkeys(m for m in del_yaml + list(usados) if str(m).startswith("gemini/")))
+    return [(m, int((usados.get(m) or {}).get("peticiones", 0)), limite, bool((usados.get(m) or {}).get("agotado")))
+            for m in modelos]
+
+
+def _texto_cupo(peticiones: int, limite: int, agotado: bool, reinicio: str) -> str:
+    if agotado or peticiones >= limite:
+        return f"agotado hasta las {reinicio} ({peticiones} de {limite} peticiones hoy)"
+    return f"quedan {limite - peticiones} de {limite} peticiones hoy"
+
+
+def escribir_cupos(momento: str = "Al empezar el informe") -> None:
+    """Fallo 92: una línea en el log con lo que queda hoy de cada modelo de Gemini. La llama el grafo al empezar."""
+    try:
+        config = _config()
+        _, reinicio = _cupo_gemini(config)
+        cupos = cupos_gemini(config)
+        partes = [f"{m}: {_texto_cupo(n, limite, agotado, reinicio)}" for m, n, limite, agotado in cupos]
+        # Fallo 99: si al primero de algún perfil le quedan menos de las que suele gastar una ejecución, se avisa
+        por_ejecucion = int(((config.get("cupos") or {}).get("gemini") or {}).get("por_ejecucion") or 0)
+        principales = {_resolver(lista[0]) for lista in (config.get("perfiles") or {}).values() if lista}
+        cortos = [(m, 0 if agotado else max(limite - n, 0)) for m, n, limite, agotado in cupos
+                  if m in principales and (agotado or limite - n < por_ejecucion)]
+    except Exception:
+        return
+    if partes:
+        _escribir(f"[gateway] {momento}, cupo de Gemini (vuelve a empezar a las {reinicio}): " + "; ".join(partes))
+    for modelo, quedan in cortos if por_ejecucion else []:
+        _escribir(f"[gateway] Ojo: a {modelo} le quedan {quedan} peticiones hoy y una ejecución gasta unas "
+                  f"{por_ejecucion}: el resto de sus llamadas irán a sus reservas (más lentas o de menos calidad)")
+
+
+class _AvisoDeCupo(logging.Handler):
+    """Fallo 92: LiteLLM escribe «Fallback attempt failed for model gemini/…: … RESOURCE_EXHAUSTED …» cuando falla un
+    modelo de la lista; ese error no llega al gateway si responde una reserva. Así se sabe que el cupo está agotado."""
+
+    _FALLO = re.compile(r"Fallback attempt failed for model (gemini/\S+?): (.*)", re.DOTALL)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            # El handler de LiteLLM, que va antes, deja el mensaje ya formateado (sin args): se lee del texto. El error
+            # entero, si viene (exc_info), por si el mensaje llega recortado
+            m = self._FALLO.match(record.getMessage())
+            error = str(record.exc_info[1]) if record.exc_info and record.exc_info[1] else ""
+            if m and sin_cupo_diario(f"{m.group(2)} {error}"):  # fallo 92: solo el diario
+                _anotar_gemini(m.group(1), agotado=True)
+        except Exception:
+            pass
 
 
 def _sumar(modelo_usado: str, entrada, salida) -> None:
@@ -258,6 +539,11 @@ def resumen_consumo(reiniciar: bool = True) -> None:
         if al_dia:
             lineas.append(f"  {proveedor}: {_miles(round(gastadas))} de sus {_miles(al_dia)} neuronas al día "
                           f"({_por_ciento(gastadas, al_dia)})")
+    # Fallo 92: lo que queda hoy de cada modelo de Gemini, contando también las ejecuciones anteriores
+    _, reinicio = _cupo_gemini(config)
+    for modelo, peticiones, limite, agotado in cupos_gemini(config):
+        if peticiones or agotado or modelo in consumo:
+            lineas.append(f"  {modelo}, cupo de hoy: {_texto_cupo(peticiones, limite, agotado, reinicio)}")
     for nombre, precio in (config.get("candidatos") or {}).items():
         lineas.append(f"  Todo con {nombre}: {_dolares(_coste(total, precio))}")
     falta = f" (sin contar {', '.join(sin_precio)}, que no tiene precio)" if sin_precio else ""
@@ -281,6 +567,142 @@ def _modelo_usado(respuesta, kwargs: dict) -> str:
     return pedido
 
 
+# Fallo 82: el 12 nov, la fase de BI del roadmap fueron 8.192 «!» (gpt-oss-120b en Cloudflare, reserva de Gemini sin
+# cupo), y se dio por buena: solo se avisaba de que estaba cortada. Ahora una respuesta degenerada cuenta como fallo y
+# se pide a la siguiente reserva. Es degenerada si un mismo trozo de 1–30 caracteres se repite 20 veces o más seguidas
+# y ocupa 400 caracteres o más, o si un texto largo usa casi un solo carácter. Las tablas markdown, los separadores
+# (|---|, ----) y las listas no cuentan: un trozo hecho solo de esos signos tiene que ocupar 3.000 caracteres.
+_SIGNOS_MARKDOWN = set("|-:=*_#~`+.>/\\ \t\r\n")
+_TROZO_REPETIDO = re.compile(r"(.{1,30}?)\1{19,}", re.DOTALL)
+AVISO_DEGENERADA = ("**No se ha podido generar esta sección.** Los modelos disponibles han devuelto un texto no "
+                    "válido (por ejemplo, un mismo carácter repetido miles de veces). Hay que volver a generarla.")
+
+
+def motivo_degenerada(texto: str) -> str:
+    """Fallo 82: por qué una respuesta es degenerada («"!" repetido 8.192 veces seguidas»), o "" si es normal."""
+    texto = (texto or "").strip()
+    if len(texto) < 200:
+        return ""
+    for m in _TROZO_REPETIDO.finditer(texto):
+        trozo, largo = m.group(1), len(m.group(0))
+        if not trozo.strip():
+            continue  # espacios y saltos de línea
+        if largo >= (3000 if set(trozo) <= _SIGNOS_MARKDOWN else 400):
+            return f"«{trozo.strip()[:20]}» repetido {_miles(largo // len(trozo))} veces seguidas"
+    if len(texto) >= 1000:
+        visibles = [c for c in texto if not c.isspace()]
+        distintos = set(visibles)
+        if len(distintos) <= 10:
+            return f"solo {len(distintos)} caracteres distintos en {_miles(len(texto))}"
+        letras = Counter(c for c in visibles if c not in _SIGNOS_MARKDOWN)
+        if letras:
+            caracter, veces = letras.most_common(1)[0]
+            if veces > 0.5 * len(visibles):
+                return f"«{caracter}» es el {round(100 * veces / len(visibles))} % del texto"
+    return ""
+
+
+def _reservas_que_quedan(respuesta, kwargs: dict) -> tuple[str, list[dict]]:
+    """Fallo 82: el modelo que ha respondido y las reservas que van detrás de él en la lista de la llamada."""
+    usado = _modelo_usado(respuesta, kwargs).rpartition(" → reserva ")[2]
+    reservas = [r if isinstance(r, dict) else {"model": str(r)} for r in kwargs.get("fallbacks") or []]
+    nombres = [str(kwargs.get("model", ""))] + [str(r.get("model", "")) for r in reservas]
+    return usado, reservas[nombres.index(usado):] if usado in nombres else reservas
+
+
+# --- Fallo 96: como mucho N peticiones por minuto móvil a cada modelo ---
+# Gemini gratis admite 5 por minuto y modelo (quotaId GenerateRequestsPerMinutePerProjectPerModel-FreeTier). El 14 nov,
+# con las 7 fases del roadmap a la vez, la de BI recibió un 429 y pasó a Cloudflare. Ahora la llamada que llegaría al
+# límite espera su turno. Cada modelo guarda las horas reservadas de sus peticiones; una nueva toma la primera hora que
+# deje como mucho N en cualquier minuto. Con un bloqueo, vale entre los hilos del roadmap y de costes ∥ perfiles.
+VENTANA = 60.0  # segundos
+MARGEN = 1.0    # segundos de más, para no rozar el límite
+_reservas_por_minuto: dict[str, list[float]] = {}
+_bloqueo_minuto = threading.Lock()
+
+
+def _limite_por_minuto(modelo: str, config: dict | None = None) -> int:
+    """Las peticiones por minuto del yaml para un modelo (las suyas o las de su proveedor); 0 si no tiene límite."""
+    config = config if config is not None else _config()
+    proveedor = str(modelo).partition("/")[0]
+    reglas = {**((config.get("proveedores") or {}).get(proveedor) or {}),
+              **((config.get("modelos") or {}).get(str(modelo)) or {})}
+    return int(reglas.get("peticiones_por_minuto") or 0)
+
+
+def _reservar_hueco(modelo: str, limite: int, ahora: float | None = None) -> float:
+    """Fallo 96: reserva la hora de la siguiente petición a `modelo` y devuelve cuántos segundos hay que esperar."""
+    if limite <= 0:
+        return 0.0
+    ahora = time.monotonic() if ahora is None else ahora
+    with _bloqueo_minuto:
+        horas = [h for h in _reservas_por_minuto.get(modelo, []) if h > ahora - VENTANA - MARGEN]
+        hora = ahora if len(horas) < limite else max(ahora, horas[-limite] + VENTANA + MARGEN)
+        horas.append(hora)
+        _reservas_por_minuto[modelo] = horas
+    return hora - ahora
+
+
+def _esperar_turno(kwargs: dict) -> float:
+    """Fallo 96: reserva el hueco del modelo de la llamada y dice en el log cuánto va a esperar. Devuelve los segundos."""
+    modelo = str(kwargs.get("model", ""))
+    if "mock_response" in kwargs:
+        return 0.0  # las respuestas simuladas de los tests no van al proveedor
+    try:
+        if modelo in _fuera_de_juego():
+            return 0.0  # fallo 99: un modelo sin cupo hoy no reserva hueco ni hace esperar a nadie
+        limite = _limite_por_minuto(modelo)
+        espera = _reservar_hueco(modelo, limite)
+    except Exception:
+        return 0.0  # el limitador nunca puede romper una llamada
+    if espera >= 0.5:  # fallo 99: el 16 nov salían «espera 0,0 s», que no dicen nada
+        metadata = kwargs.get("metadata")
+        tarea = metadata.get("aidm_tarea") if isinstance(metadata, dict) else ""
+        segundos = f"{espera:.1f}".replace(".", ",")
+        _escribir(f"[gateway] {tarea or '¿tarea?'} · {modelo} espera {segundos} s para no pasar de {limite} "
+                  "peticiones por minuto")
+    return espera
+
+
+async def _acompletion_con_turno(*args, **kwargs):
+    """Fallo 96: cada modelo de la lista de reservas va por litellm.acompletion: aquí espera su turno si hace falta."""
+    espera = _esperar_turno(kwargs)
+    if espera > 0:
+        await asyncio.sleep(espera)
+    return await _acompletion_con_turno.original(*args, **kwargs)
+
+
+def _llamar(original, args, kwargs):
+    """Fallo 95: sin reservas, LiteLLM reintenta en la misma llamada aunque el error sea de plan. Aquí el primer intento
+    va sin reintentos y, si el error no es de plan, se repite con los que quedan (los mismos intentos en total que
+    antes). Con reservas, los reintentos los corta _num_reintentos()."""
+    reintentos = int(kwargs.get("num_retries") or 0)
+    if kwargs.get("fallbacks"):
+        return original(*args, **kwargs)  # cada modelo de la lista espera su turno en _acompletion_con_turno
+    espera = _esperar_turno(kwargs)  # fallo 96: sin reservas, la llamada va directa al modelo
+    if espera > 0:
+        time.sleep(espera)
+    if not reintentos:
+        return original(*args, **kwargs)
+    try:
+        return original(*args, **{**kwargs, "num_retries": 0})
+    except Exception as exc:
+        if fuera_del_plan(exc) or sin_reintentar(kwargs.get("model"), exc):  # fallo 100
+            raise
+    return original(*args, **{**kwargs, "num_retries": reintentos - 1})
+
+
+def _num_reintentos(kwargs=None, exception=None, **resto):
+    """Fallo 95: los reintentos que decide LiteLLM tras un error dentro de la lista de reservas (cada modelo va por
+    acompletion). Un error de plan no se reintenta: se salta el modelo y LiteLLM pasa a la siguiente reserva."""
+    if fuera_del_plan(exception):
+        _saltar((kwargs or {}).get("model"), exception)
+        return 0, kwargs
+    if sin_reintentar((kwargs or {}).get("model"), exception):  # fallo 100: Gemini con 503 o 429 por minuto
+        return 0, kwargs
+    return _num_reintentos.original(kwargs=kwargs, exception=exception, **resto)
+
+
 def _completion_registrada(*args, **kwargs):
     """litellm.completion, y si la llamada viene del gateway (lleva su tarea), se registra. La usan tanto CrewAI como
     completar(), así que sale una línea por llamada, con el modelo que de verdad ha respondido. Antes se registraba
@@ -291,16 +713,24 @@ def _completion_registrada(*args, **kwargs):
     tarea = metadata.get("aidm_tarea") if isinstance(metadata, dict) else None
     if not tarea:
         return original(*args, **kwargs)
+    kwargs = _sin_saltados(kwargs)  # fallo 95: los modelos fuera del plan no se llaman
     inicio = time.monotonic()
     try:
-        respuesta = original(*args, **kwargs)
+        respuesta = _llamar(original, args, kwargs)
     except Exception as exc:
+        if fuera_del_plan(exc):  # fallo 95: sin reservas que respondan
+            _saltar(kwargs.get("model"), exc)
         try:
             _registrar(tarea, str(kwargs.get("model", "")), kwargs.get("messages"), "", None,
                        time.monotonic() - inicio, f"{type(exc).__name__}: {exc}")
+            if sin_cupo_diario(exc):  # fallo 92: Gemini sin cupo del día y sin reservas que respondan
+                _anotar_gemini(str(kwargs.get("model", "")), agotado=True)
         except Exception:
             pass  # el registro nunca puede romper la llamada
         raise
+    if "mock_response" not in kwargs:  # fallo 92: una petición más del cupo de Gemini (las de los tests no cuentan)
+        _anotar_gemini(_modelo_usado(respuesta, kwargs).rpartition(" → reserva ")[2])
+    texto = ""
     try:
         uso = getattr(respuesta, "usage", None)
         uso = {"prompt_tokens": getattr(uso, "prompt_tokens", None),
@@ -311,10 +741,37 @@ def _completion_registrada(*args, **kwargs):
                    time.monotonic() - inicio, cortada=cortada)
     except Exception:
         pass  # una respuesta en streaming, por ejemplo: se devuelve igual, sin registrar
-    return respuesta
+    # Fallo 82: una respuesta degenerada no llega al informe. Se pide a la siguiente reserva (con sus reglas y las que
+    # quedan detrás); si no queda ninguna, se devuelve un aviso en lugar de la basura. No se lanza una excepción:
+    # CrewAI repetiría la tarea (más peticiones del cupo) y, en la propuesta, tiraría las cuatro secciones.
+    try:
+        motivo = motivo_degenerada(texto) if isinstance(texto, str) else ""
+    except Exception:
+        motivo = ""  # la comprobación nunca puede romper la llamada
+    if not motivo:
+        return respuesta
+    usado, quedan = _reservas_que_quedan(respuesta, kwargs)
+    if not quedan:
+        _escribir(f"[gateway] {tarea} · {usado} ha dado una respuesta degenerada ({motivo}) y no quedan reservas: "
+                  "la sección sale vacía, con un aviso")
+        respuesta.choices[0].message.content = AVISO_DEGENERADA
+        return respuesta
+    siguiente, resto = quedan[0], quedan[1:]
+    _escribir(f"[gateway] {tarea} · {usado} ha dado una respuesta degenerada ({motivo}); pasa a la reserva "
+              f"{siguiente.get('model')}")
+    nuevos = {k: v for k, v in kwargs.items() if k not in ("num_retries", "timeout", "max_tokens", "fallbacks")}
+    nuevos.update(siguiente)  # el modelo de la reserva y sus reglas
+    if resto:
+        nuevos["fallbacks"] = resto
+    return _completion_registrada(*args, **nuevos)
 
 
 if not getattr(litellm.completion, "aidm_gateway", False):  # una sola vez, aunque el módulo se importe de nuevo
     _completion_registrada.original = litellm.completion
     _completion_registrada.aidm_gateway = True
     litellm.completion = _completion_registrada
+    logging.getLogger("LiteLLM").addHandler(_AvisoDeCupo())  # fallo 92
+    _num_reintentos.original = litellm.utils._get_wrapper_num_retries  # fallo 95
+    litellm.utils._get_wrapper_num_retries = _num_reintentos
+    _acompletion_con_turno.original = litellm.acompletion  # fallo 96
+    litellm.acompletion = _acompletion_con_turno

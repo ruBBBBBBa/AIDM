@@ -28,10 +28,19 @@ import streamlit as st
 from streamlit.runtime.scriptrunner_utils.exceptions import StopException
 from streamlit.testing.v1 import AppTest
 
+import shutil
+import tempfile
+
+import utils
+
+# Fallo 116: Streamlit lee el informe generado, no la plantilla; aquí, una copia de la plantilla en una carpeta temporal
+utils.INFORME_GENERADO = Path(tempfile.mkdtemp()) / "informe_generado.html"
+shutil.copy(utils.PLANTILLA_INFORME, utils.INFORME_GENERADO)
+
 # Grafo simulado: cuenta cuántas veces se genera el informe
 grafo = types.ModuleType("graph")
 grafo.llamadas = []
-grafo.run_graph = lambda prompt, chat_history=None, avisar=None: grafo.llamadas.append(prompt) or {  # fallo 72: avisar
+grafo.run_graph = lambda prompt, chat_history=None, avisar=None, pintar_progreso=None: grafo.llamadas.append(prompt) or {  # fallo 72: avisar
     "assistant_response": "Informe generado",
     "completion_reached": True,
     "problem_case": {"nombre_del_cliente": {"value": "Iberdrola"}},

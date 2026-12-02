@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
@@ -5,11 +6,18 @@ from agents.discovery_agent_logic import run_agent
 from agents.plataforma import elegir_plataforma
 from agents.structure_proposal_agent_logic import build_structure_proposal
 from agents.solution_builder_crew import propose_solution
-from agents.roadmap_builder import roadmap_builder
+from agents.roadmap_builder import leer_fases, roadmap_builder
+from agents.resumen_secciones import completar_resumen, resumir_propuesta
+from agents import posicionamiento
 
 from utils import PLATAFORMA_OBJETIVO, load_problem_case
 
 import gateway
+import progreso
+
+# Fallo 94: los pasos de la barra de progreso, de la plataforma al informe: plataforma, estructura, propuesta, costes,
+# perfiles y equipo, resumen y las 7 fases del roadmap. Fallo 132: y las 2 llamadas del resumidor
+PASOS_DEL_INFORME = 15
 
 class AgentState(TypedDict):
     user_prompt: str
@@ -19,6 +27,7 @@ class AgentState(TypedDict):
     completion_reached: bool
     problem_solution: dict[str, Any]
     roadmap:str
+    fases_roadmap: dict[str, Any] | None  # fallo 131: las del bloque FASES DEL ROADMAP de la estructura
 
 
 def discovery_node(state: AgentState) -> AgentState:
@@ -46,7 +55,12 @@ _avisar = None
 def plataforma_node(state: AgentState) -> AgentState:
     """Fallo 67: después del discovery se elige el hiperescalar; su nube manda en todo el informe.
     Fallo 72: lo que ha decidido sale en el chat antes de que empiecen los agentes del informe."""
+    posicionamiento.lanzar(state.get("problem_case", {}))  # fallo 135: en paralelo con las decisiones; no se espera
+    progreso.pintar_pendiente()  # fallo 94: la barra sale en 0 en cuanto empieza el informe
+    gateway.escribir_cupos("Al empezar el informe")  # fallo 92: cuántas peticiones de Gemini quedan hoy
+    progreso.pintar_pendiente()  # fallo 94: la barra sale en 0 en cuanto empieza el informe
     problem_case = elegir_plataforma(state.get("problem_case", {}))
+    progreso.avanzar("Plataforma elegida")
     mensaje = (problem_case.get(PLATAFORMA_OBJETIVO) or {}).get("mensaje")
     if _avisar and mensaje:
         try:
@@ -63,10 +77,15 @@ def structure_proposal_node(state: AgentState) -> AgentState:
     
     structure_proposal = build_structure_proposal(problem_case, chat_history)
     print("STRUCTURE PROPOSAL COMPLETADO\n\n\n")
-    
+    progreso.avanzar("Estructura de la solución")  # fallo 94
+    # Fallo 131: el bloque FASES DEL ROADMAP va al roadmap; la propuesta recibe la estructura sin él y, si el cliente
+    # ya tiene alguna fase, la línea «Ya implantado en el cliente…» (el stack del caso valida cada «ya lo tiene»)
+    structure_proposal, fases = leer_fases(structure_proposal, problem_case)
+
     return {
         **state,
         "assistant_response": structure_proposal,
+        "fases_roadmap": fases,
     }
 
 def solution_building_node(state: AgentState) -> AgentState:
@@ -86,8 +105,16 @@ def solution_building_node(state: AgentState) -> AgentState:
 def roadmap_node(state: AgentState) -> AgentState:
     problem_solution = state.get("problem_solution")
 
-    roadmap_response = roadmap_builder(problem_solution, state.get("problem_case"))
+    # Fallo 132: la llamada 1 del resumidor (las secciones de la propuesta) va en un hilo, a la vez que el roadmap
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="resumen") as hilo:
+        resumen_propuesta = hilo.submit(resumir_propuesta, state.get("problem_case"))
+        roadmap_response = roadmap_builder(problem_solution, state.get("problem_case"),
+                                           fases=state.get("fases_roadmap"))  # fallo 131
+        progreso.esperar([resumen_propuesta])
     print("ROADMAP COMPLETADO\n\n\n")
+    # Fallo 132: la llamada 2 (general, puntos clave, fases y CRISP-DM) y la pestaña Resumen del informe
+    completar_resumen(resumen_propuesta.result(), problem_solution, state.get("problem_case"),
+                      state.get("fases_roadmap"))
 
     return {
         **state,
@@ -129,7 +156,8 @@ aidm_graph = build_graph()
 # Agent run function
 
 
-def run_graph(user_prompt: str, chat_history: list[dict[str, str]] | None = None, avisar=None) -> dict:
+def run_graph(user_prompt: str, chat_history: list[dict[str, str]] | None = None, avisar=None,
+              pintar_progreso=None) -> dict:
     """avisar (fallo 72): función que recibe un texto y lo escribe en el chat mientras sigue el grafo."""
     global _avisar
     _avisar = avisar
@@ -141,10 +169,14 @@ def run_graph(user_prompt: str, chat_history: list[dict[str, str]] | None = None
         "completion_reached": False,
         "roadmap": "",
     }
+    # Fallo 94: pintar_progreso(fraccion, texto) pinta la barra; solo se llama desde este hilo (el de la sesión)
+    if pintar_progreso:
+        progreso.empezar(pintar_progreso, PASOS_DEL_INFORME, "Eligiendo la plataforma…")
     try:
         resultado = aidm_graph.invoke(initial_state)
     finally:
         _avisar = None
+        progreso.terminar()
     if resultado.get("completion_reached"):
         gateway.resumen_consumo()  # lo que ha gastado la ejecución, al acabar el informe
     return resultado

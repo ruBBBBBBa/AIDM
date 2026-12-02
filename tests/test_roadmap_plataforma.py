@@ -85,4 +85,51 @@ for agente in AGENTES:
         assert "Tableau" in historia or "Looker" in historia, f"la experiencia de {agente} solo menciona Power BI"
 print("OK 3: el rol y el objetivo de los 7 agentes no fijan marcas, y su experiencia cubre varias nubes y herramientas")
 
+# 4) Fallo 102: las etiquetas del flujo del roadmap y los chips de las tarjetas salen del inventario, no fijas de la
+#    plantilla («Azure Data Factory», «ADLS Gen2»…); la fase sin servicios lleva la plataforma
+from bs4 import BeautifulSoup
+
+INVENTARIO_AWS = [{"servicio": s, "capa": c, "fase": "mvp", "alternativa": ""} for s, c in [
+    ("Amazon Kinesis Data Streams", "ingesta"), ("AWS Database Migration Service (DMS)", "ingesta"),
+    ("AWS Glue Data Catalog", "ingesta"), ("Amazon S3 (capas Bronze, Silver y Gold)", "almacenamiento"),
+    ("AWS Glue", "procesamiento"), ("Amazon Athena", "analítica"), ("Amazon SageMaker AI", "analítica / IA"),
+    ("Power BI (Microsoft 365)", "visualización"), ("AWS KMS", "seguridad")]]
+EN_AWS = {**CASO_AWS, "plataforma_objetivo": {"value": "Amazon Web Services (AWS)"}}
+etiquetas = rb.etiquetas_del_flujo(INVENTARIO_AWS, EN_AWS)
+assert etiquetas == {"roadmap-sources": "Sistemas del cliente",
+                     "roadmap-ingestion": "Kinesis Data Streams · Database Migration Service",
+                     "roadmap-storage": "S3", "roadmap-etl": "Glue", "roadmap-modeling": "Athena",
+                     "roadmap-ml": "SageMaker AI", "roadmap-bi": "Power BI"}, etiquetas
+sin_bi = [f for f in INVENTARIO_AWS if f["capa"] != "visualización"]
+assert rb.etiquetas_del_flujo(sin_bi, EN_AWS)["roadmap-bi"] == "Amazon Web Services (AWS)"
+shutil.copy("data_structures/solution_builder_report.html", copia)  # fallo 116: cada ejecución parte de la plantilla
+rb.inject_roadmap_into_html(*["Texto de la fase."] * 7, etiquetas=etiquetas)
+sopa = BeautifulSoup(copia.read_text(encoding="utf-8"), "html.parser")
+flujo = [s.get_text(strip=True) for s in sopa.select(".rdm-pipe-tech")]
+chips = [s.get_text(strip=True) for s in sopa.select("#rdm-stages-container .rdm-tech-chip")]
+assert flujo == list(etiquetas.values()) and chips == list(etiquetas.values()), (flujo, chips)
+assert not any(a in " ".join(flujo + chips) for a in SOLO_AZURE)
+subtitulo = sopa.select_one("#card-roadmap-ingestion .section-header-text > span").get_text()
+assert subtitulo == "Estrategia y pipelines con Kinesis Data Streams · Database Migration Service", subtitulo
+assert not sopa.select("#rdm-stages-container .rdm-tech-chip[hidden]")
+# Fallo 116: una fase sin etiqueta oculta su chip y deja el subtítulo sin herramienta
+shutil.copy("data_structures/solution_builder_report.html", copia)
+rb.inject_roadmap_into_html(*["Texto de la fase."] * 7, etiquetas={**etiquetas, "roadmap-ingestion": ""})
+sopa = BeautifulSoup(copia.read_text(encoding="utf-8"), "html.parser")
+assert sopa.select("#card-roadmap-ingestion .rdm-tech-chip[hidden]")
+assert sopa.select_one("#card-roadmap-ingestion .section-header-text > span").get_text() == "Estrategia y pipelines"
+print("OK 4: las etiquetas del flujo y los chips del roadmap salen del inventario, sin los de Azure de la plantilla")
+
+# 5) Fallo 130: «Modelado» pasa a «Modelado / Análisis» y «ML & MLOps» a «Ops» en el flujo, las tarjetas y los logs;
+#    el chip de Ops recoge también la monitorización, y sus prompts son más generales
+nombres = [s.get_text(strip=True) for s in sopa.select(".rdm-pipe-name")]
+assert nombres[4:6] == ["Modelado / Análisis", "Ops"], nombres
+assert sopa.select_one("#card-roadmap-modeling h2").get_text(" ", strip=True) == "05 Modelado / Análisis"
+assert sopa.select_one("#card-roadmap-ml h2").get_text(" ", strip=True) == "06 Ops"
+assert not any(v in sopa.get_text() for v in ("Modelado & Serving", "Machine Learning & MLOps", "ML & MLOps"))
+assert rb.TITULOS[4:6] == ["Modelado / Análisis", "Ops"], rb.TITULOS
+assert rb.etiquetas_del_flujo([{"servicio": "Amazon CloudWatch", "capa": "monitorización", "fase": "mvp",
+                                "alternativa": ""}], EN_AWS)["roadmap-ml"] == "CloudWatch"
+print("OK 5: las fases se llaman «Modelado / Análisis» y «Ops» en el flujo, las tarjetas y los logs")
+
 print("\nTodo bien: el fallo 6 está arreglado (en la parte que se puede comprobar sin el LLM real).")

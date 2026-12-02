@@ -1,4 +1,5 @@
 ﻿import json
+import difflib
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -87,12 +88,42 @@ def _extract_json_object(text: str) -> str:
         return "{}"
     return cleaned[start : end + 1]
 
+# Fallo 109: el 18 nov, Flash-Lite escribió «alg\u00ún» (un \u con solo dos cifras) en el JSON del discovery. json.loads
+# lo rechazó, el turno se quedó sin cambios ni respuesta y el asistente volvió a pedir el volumen. Ahora se quitan los
+# escapes no válidos y, si aún no se lee, se prueba json_repair (si está instalado). El log dice qué ha pasado.
+_ESCAPE_NO_VALIDO = re.compile(r'\\u(?![0-9a-fA-F]{4})[0-9a-fA-F]{0,3}|\\(?=[^"\\/bfnrtu])')
+
+
+def _leer_json(raw_output: str, etiqueta: str = "discovery", si_falla: str = "el turno sale sin cambios") -> Any:
+    """El objeto del JSON del modelo, o None si no se puede leer ni reparándolo.
+    Fallo 132: etiqueta y si_falla, para que el resumidor del informe lo use con sus propias líneas de log."""
+    bruto = _extract_json_object(raw_output)
+    try:
+        return json.loads(bruto, strict=False)
+    except ValueError as exc:
+        error = exc
+    try:
+        payload = json.loads(_ESCAPE_NO_VALIDO.sub("", bruto), strict=False)
+        logger.warning("[%s] El JSON del modelo traía escapes no válidos (%s): se han quitado", etiqueta, error)
+        return payload
+    except ValueError:
+        pass
+    try:
+        from json_repair import repair_json
+        payload = repair_json(bruto, return_objects=True)
+        if isinstance(payload, dict) and payload:
+            logger.warning("[%s] El JSON del modelo no era válido (%s): se ha reparado con json_repair", etiqueta, error)
+            return payload
+    except Exception:
+        pass
+    logger.error("[%s] No se ha podido leer el JSON del modelo (%s): %s", etiqueta, error, si_falla)
+    return None
+
 
 def _parse_plan(raw_output: str, allowed_fields: set[str]) -> dict[str, Any]:
     parsed: dict[str, Any] = {"updates": [], "assistant_reply": "", "update_status": None, "campo_preguntado": None}
-    try:
-        payload = json.loads(_extract_json_object(raw_output), strict =False)
-    except Exception:
+    payload = _leer_json(raw_output)  # fallo 109
+    if not isinstance(payload, dict):
         return parsed
 
     updates = payload.get("updates")
@@ -102,7 +133,11 @@ def _parse_plan(raw_output: str, allowed_fields: set[str]) -> dict[str, Any]:
             if not isinstance(upd, dict):
                 continue
             field_key = upd.get("field_key")
-            operation = upd.get("operation", "replace")
+            # Fallo 75: una lista (evidencias) nunca se sustituye, se le añade. El 12 nov el modelo no puso operation en
+            # el turno del plazo, se aplicó replace y se perdieron las notas de los 13 turnos anteriores
+            operation = upd.get("operation") or ("merge" if field_key in LIST_FIELDS else "replace")
+            if field_key in LIST_FIELDS and operation == "replace":
+                operation = "merge"
             value = upd.get("value")
             if field_key not in allowed_fields:
                 continue
@@ -133,7 +168,9 @@ def _parse_plan(raw_output: str, allowed_fields: set[str]) -> dict[str, Any]:
 _CIFRA = re.compile(r"\d+(?:[.,]\d+)*")
 _ENUMERACION = re.compile(r"\(\d{1,2}\)|(?:^|(?<=\s))\d{1,2}[.)](?=\s)")  # (1)  1.  2)
 _TODO = re.compile(r"\b100\s?%")  # «100 %» es otra forma de decir «todo»
-
+# Fallo 110: el 18 nov, Flash-Lite escribió «50 por ciento»; «ciento» se leía como 100, que el usuario no había dicho, y
+# se descartaron los KPIs. «por ciento» y «por cien» se cambian por «%» antes de buscar las cifras.
+_POR_CIENTO = re.compile(r"\bpor\s*cien(?:to)?\b", re.IGNORECASE)
 
 # Interpretación conservadora de números escritos en español para el filtro antifabricación.
 # Solo valida equivalencias numéricas: no cambia el texto guardado en los campos.
@@ -199,7 +236,7 @@ def _numeros_escritos(texto: str) -> set[str]:
 def _cifras(texto: str) -> set[str]:
     """Números que aparecen en un texto, sin separadores: '90.000' y '90000' cuentan igual.
     No cuentan los de una enumeración ni el «100 %»."""
-    limpio = _TODO.sub("", _ENUMERACION.sub("", texto or ""))
+    limpio = _TODO.sub("", _ENUMERACION.sub("", _POR_CIENTO.sub("%", texto or "")))  # fallo 110
     cifras = {c.replace(".", "").replace(",", "") for c in _CIFRA.findall(limpio)}
     return cifras | _numeros_escritos(limpio)
 
@@ -225,6 +262,115 @@ def _sin_cifras_inventadas(updates: list[dict[str, Any]], textos_usuario: str) -
             continue
         limpios.append(upd)
     return limpios
+
+# Fallo 107 (a): una evidencia que solo dice que algo no se ha mencionado no es una frase del usuario
+_SOLO_AUSENCIA = re.compile(r"\b(?:no se (?:ha |han )?mencionad\w*|no se mencionan?|sin mencionar|no menciona\w*|"
+                            r"no se (?:ha )?(?:especificad\w*|indicad\w*|detallad\w*)|no se (?:especifica|indica|detalla)n?|"
+                            r"sin especificar|sin detallar|not mentioned|no mention)\b")
+
+
+def _sin_notas_de_ausencia(updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fallo 107 (a): quita de las evidencias los valores que dicen que algo no se ha mencionado («No se menciona
+    volumen de datos…», «Buscan servicio integral sin mencionar…»). Son notas del modelo, no frases del cliente, y los
+    agentes las leían como datos. El 19 nov salieron tres en los dos primeros turnos."""
+    limpios: list[dict[str, Any]] = []
+    for upd in updates:
+        valor = upd.get("value")
+        if upd.get("field_key") != "evidencias" or not isinstance(valor, list):
+            limpios.append(upd)
+            continue
+        buenas = [v for v in valor if not (isinstance(v, str) and _SOLO_AUSENCIA.search(utils._normalize_text(v)))]
+        if len(buenas) < len(valor):
+            logger.warning("Evidencias descartadas: %d dicen que algo no se ha mencionado", len(valor) - len(buenas))
+        if buenas:
+            limpios.append({**upd, "value": buenas})
+    return limpios
+
+
+# Fallo 120: una evidencia con una deducción del modelo («(implícito por objetivo de unificación)») no es una frase del
+# usuario: el 21 nov salió una
+_DEDUCCION = re.compile(r"\b(?:implicit[oa]s?|implicitamente|se (?:deduce|infiere|presupone|supone)|deducid[oa]s?|"
+                        r"inferid[oa]s?|por deduccion|presumiblemente|implied|inferred)\b")
+
+
+def _sin_deducciones(updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fallo 120: quita de las evidencias las que llevan una deducción del modelo («implícito por…», «se deduce…»)."""
+    limpios: list[dict[str, Any]] = []
+    for upd in updates:
+        valor = upd.get("value")
+        if upd.get("field_key") != "evidencias" or not isinstance(valor, list):
+            limpios.append(upd)
+            continue
+        buenas = [v for v in valor if not (isinstance(v, str) and _DEDUCCION.search(utils._normalize_text(v)))]
+        if len(buenas) < len(valor):
+            logger.warning("Evidencias descartadas: %d llevan una deducción del modelo", len(valor) - len(buenas))
+        if buenas:
+            limpios.append({**upd, "value": buenas})
+    return limpios
+
+
+# Fallo 107 (b): si el usuario no ha respondido y el LLM repite la pregunta casi igual, se pasa a otro campo
+PARECIDO_MAXIMO = 0.8
+OTRA_PREGUNTA = {
+    "es": "Lo dejamos para más adelante. Para avanzar, necesito este dato: ",
+    "en": "Let's come back to that later. To move on, I need this: ",
+}
+
+
+def _se_repite(respuesta: str, anterior: str) -> bool:
+    """Fallo 107 (b): la respuesta es casi la misma pregunta que el turno anterior."""
+    a, b = utils._normalize_text(respuesta or ""), utils._normalize_text(anterior or "")
+    return bool(a and b) and difflib.SequenceMatcher(None, a, b).ratio() >= PARECIDO_MAXIMO
+
+
+def _sin_repetir(llm_reply: str, campo: str | None, problem_case_before: dict[str, Any],
+                 problem_case_after: dict[str, Any], user_prompt: str,
+                 chat_history: list[dict[str, str]] | None) -> tuple[str, str | None]:
+    """Fallo 107 (b): el 19 nov el turno 2 repitió con las mismas palabras la pregunta del objetivo, que el usuario no
+    había respondido. Si la respuesta repite la pregunta anterior sobre el mismo campo, que sigue sin dato, se pregunta
+    por el siguiente campo pendiente; ese queda para más adelante. Sin otro campo pendiente, se deja como está."""
+    anterior = _ultima_pregunta(chat_history)
+    pendientes = [p.partition(": ")[0] for p in _get_pending_fields(problem_case_after)]  # «campo: descripción»
+    if (not campo or campo != problem_case_before.get(CAMPO_PREGUNTADO) or not _se_repite(llm_reply, anterior)
+            or campo not in pendientes):
+        return llm_reply, campo
+    otros = [c for c in pendientes if c != campo]
+    if not otros:
+        return llm_reply, campo
+    siguiente = otros[0]
+    descripcion = (problem_case_after.get(siguiente) or {}).get("description") or siguiente
+    palabras = re.findall(r"[a-záéíóúñ']+", f"{user_prompt} {anterior}".lower())
+    idioma = "en" if sum(p in _PALABRAS_EN for p in palabras) > sum(p in _PALABRAS_ES for p in palabras) else "es"
+    print(f"[discovery] {campo}: la pregunta se repetía igual; se pasa a {siguiente}")
+    return OTRA_PREGUNTA[idioma] + descripcion, siguiente
+
+
+# Fallo 107 (c): una frase que da el discovery o el caso por completado («El discovery se considera completado»)
+_DICE_COMPLETADO = re.compile(r"\b(?:discovery|el caso|the case|tengo todo)\b[^.?!]*\b(?:completad[oa]|completed?)\b"
+                              r"|\b(?:completad[oa]|completed?)\b[^.?!]*\b(?:discovery|el caso|the case)\b")
+
+# Fallo 107 (d): el 20 nov el último turno guardó el equipo técnico y en la misma respuesta volvía a preguntar por él
+YA_LO_TENGO = {
+    "es": "Gracias, eso ya lo tengo. Para avanzar, necesito este dato: ",
+    "en": "Thanks, I already have that. To move on, I need this: ",
+}
+
+
+def _sin_preguntar_lo_dicho(llm_reply: str, campo: str | None, problem_case_after: dict[str, Any], user_prompt: str,
+                            chat_history: list[dict[str, str]] | None) -> tuple[str, str | None]:
+    """Fallo 107 (d): si la pregunta es por un campo que ya tiene dato (de este turno o de antes), se pregunta por el
+    primer campo pendiente. Sin campos pendientes, o sin campo preguntado, se deja como está."""
+    datos = problem_case_after.get(campo) if campo else None
+    pendientes = [p.partition(": ")[0] for p in _get_pending_fields(problem_case_after)]
+    if not isinstance(datos, dict) or "value" not in datos or campo in pendientes or not pendientes:
+        return llm_reply, campo
+    siguiente = pendientes[0]
+    descripcion = (problem_case_after.get(siguiente) or {}).get("description") or siguiente
+    palabras = re.findall(r"[a-záéíóúñ']+", f"{user_prompt} {_ultima_pregunta(chat_history)}".lower())
+    idioma = "en" if sum(p in _PALABRAS_EN for p in palabras) > sum(p in _PALABRAS_ES for p in palabras) else "es"
+    print(f"[discovery] {campo}: ya tiene dato; se pregunta por {siguiente}")
+    return YA_LO_TENGO[idioma] + descripcion, siguiente
+
 
 def _apply_plan(plan: dict[str, Any]) -> dict:
 # Cada cambio se construye por separado: si uno no tiene el formato esperado, se descarta solo ese.
@@ -276,6 +422,8 @@ def _pedir_estado(problem_case: dict[str, Any], user_prompt: str, chat_history: 
     Devuelve el Future (o None si no hay campo por el que se haya preguntado)."""
     por_decidir = _campo_por_decidir(problem_case)
     if not por_decidir:
+        return None
+    if len(str(user_prompt).strip()) > decisiones.LARGO_MAXIMO_RESPUESTA:  # fallo 76: el turno no lo espera
         return None
     campo, datos = por_decidir
     return _EN_PARALELO.submit(decisiones.estado_respuesta, campo, datos.get("description", ""),
@@ -428,10 +576,15 @@ def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]
         "No deduzcas, no estimes ni completes nada por tu cuenta: si un dato no se ha dicho, el campo se queda pendiente. "
         "Nunca escribas cifras (volúmenes, porcentajes, importes, plazos) que el usuario no haya dado.\n"
         "2. Si el usuario da varios datos a la vez, guárdalos todos en este turno, cada uno en su campo, "
-        "aunque no sea el campo por el que preguntaste.\n"
+        "aunque no sea el campo por el que preguntaste. "
+        # Fallo 120: el 21 nov el stack se quedó en «ERP antiguo» y los programas que nombró el cliente, en evidencias
+        "Si da más detalle de un campo que ya tiene valor (por ejemplo, nombra los programas de un stack que estaba "
+        "como «ERP antiguo»), reescribe ese campo con operation 'replace' y un valor que junte lo que ya tenía y lo "
+        "nuevo; no lo dejes solo en evidencias.\n"
         "3. Valores breves y literales: una frase como máximo, con las palabras y cifras del usuario. "
         "Sin markdown (ni ** ni listas) y sin análisis ni recomendaciones: la solución la diseñan otros agentes después.\n"
-        "4. En 'evidencias' (lista, operation 'merge') anota frases cortas de lo que ha dicho el usuario, nunca conclusiones tuyas, "
+        "4. En 'evidencias' (lista, operation 'merge') anota frases cortas de lo que ha dicho el usuario, nunca conclusiones tuyas "
+        "(nada de «implícito por…» ni «se deduce…»), "
         "y sin cambiarles el sentido. Anota también ahí los detalles que no encajan en ningún campo.\n"
         "5. Campos sin dato: no los incluyas en 'updates' (nada de 'no mencionado', 'desconocido', 'N/A' ni similares). "
         "Una respuesta negativa SÍ es un dato y se guarda tal cual: si dice «no tenemos equipo de datos», escribe "
@@ -439,7 +592,10 @@ def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]
         "no aplica a su proyecto ('Confirmado por el usuario: no aplica') o que no lo sabe "
         "('Confirmado por el usuario: no lo sabe'). No lo uses en ningún otro caso.\n"
         "6. Haz UNA sola pregunta, clara y breve, sobre el campo pendiente más relevante, y pon su field_key en "
-        "'campo_preguntado' (null si no preguntas nada).\n"
+        "'campo_preguntado' (null si no preguntas nada). "
+        # Fallo 107 (b): el 19 nov repitió la pregunta del objetivo con las mismas palabras
+        "Si el usuario no ha respondido a tu pregunta anterior, no la repitas igual: hazla de otra forma, con un "
+        "ejemplo de respuesta, o pregunta por otro campo pendiente.\n"
         "7. Regla de cierre: si tras tus updates no quedan campos pendientes, usa update_status='completed' "
         "y un assistant_reply sin preguntas.\n"
         "8. Devuelve EXCLUSIVAMENTE un JSON válido, sin markdown ni texto extra, con este esquema "
@@ -501,6 +657,8 @@ def run_agent(user_prompt, chat_history: list[dict[str, str]] | None = None):
         m.get("content", "") for m in (chat_history or []) if m.get("role") == "user"
     ) + " " + str(user_prompt)
     plan["updates"] = _sin_cifras_inventadas(plan.get("updates", []), textos_usuario)
+    plan["updates"] = _sin_notas_de_ausencia(plan["updates"])  # fallo 107 (a)
+    plan["updates"] = _sin_deducciones(plan["updates"])  # fallo 120
     plan["updates"], repreguntar = _con_respuesta_cerrada(plan["updates"], problem_case_before, user_prompt,
                                                           _resultado(futuro))
     if repreguntar:
@@ -526,17 +684,25 @@ def run_agent(user_prompt, chat_history: list[dict[str, str]] | None = None):
     campo_preguntado = plan.get("campo_preguntado")
 
     # Si el LLM da el caso por cerrado pero quedan campos sin dato real, su despedida no vale: se pregunta por lo que falta.
-    if plan.get("update_status") == "completed" and problem_case_after.get("status") != "completed":
-        pending = _get_pending_fields(problem_case_after)
-        if pending:
-            campo_preguntado, _, primero = pending[0].partition(": ")
-            llm_reply = f"Aún me faltan {len(pending)} datos para cerrar el caso. Empecemos por este: {primero or campo_preguntado}"
-    
+    # Fallo 107 (c): también si lo dice solo en el texto. El 17 nov, con el caso vacío, «El discovery se considera
+    # completado…»; si no marca update_status='completed', el texto pasaba tal cual
+    pending = _get_pending_fields(problem_case_after)
+    if pending and problem_case_after.get("status") != "completed" and (
+            plan.get("update_status") == "completed" or _DICE_COMPLETADO.search(utils._normalize_text(llm_reply or ""))):
+        campo_preguntado, _, primero = pending[0].partition(": ")
+        llm_reply = f"Aún me faltan {len(pending)} datos para cerrar el caso. Empecemos por este: {primero or campo_preguntado}"
+    elif not repreguntar:  # fallo 107 (d): no se pregunta por lo que ya está dicho
+        llm_reply, campo_preguntado = _sin_preguntar_lo_dicho(llm_reply, campo_preguntado, problem_case_after,
+                                                              user_prompt, chat_history)
+
     if repreguntar:  # fallo 68: la misma pregunta otra vez, en vez de la que traía el LLM
         campo_preguntado = problem_case_before[CAMPO_PREGUNTADO]
         llm_reply = _repregunta(user_prompt, chat_history)
         _apuntar_repreguntado(campo_preguntado)
     completado = problem_case_after.get("status") == "completed"
+    if not repreguntar and not completado:  # fallo 107 (b): sin repetir la misma pregunta
+        llm_reply, campo_preguntado = _sin_repetir(llm_reply, campo_preguntado, problem_case_before,
+                                                   problem_case_after, user_prompt, chat_history)
     _guardar_campo_preguntado(None if completado else campo_preguntado)
     if completado:
         _apuntar_repreguntado(None)

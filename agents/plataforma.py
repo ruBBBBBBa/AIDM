@@ -9,6 +9,7 @@ que usa el cliente); el LLM solo la explica. Así la recomendación es la misma 
 """
 import csv
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -21,9 +22,10 @@ import utils
 from utils import _normalize_text, contexto_cliente, es_valor_de_relleno, md_to_html, parse_html
 
 CONFIG = Path("data_structures/hiperescalares.yaml")
-REPORT_PATH = Path("data_structures/solution_builder_report.html")
+REPORT_PATH = utils.INFORME_GENERADO  # fallo 116: el informe de la ejecución, no la plantilla
 TARIFAS = Path("bd/costes_perfil.csv") #Fallo 71: La misma tabla de tarifas que usan los costes
 SECCION = "content-platform"
+logger = logging.getLogger("aidm")
 CRITERIOS = ("continuidad", "ecosistema", "datos_ia", "cumplimiento", "talento")
 NOMBRES_CRITERIOS = {"continuidad": "Continuidad", "ecosistema": "Ecosistema", "datos_ia": "Datos e IA",
                      "cumplimiento": "Cumplimiento", "talento": "Talento"}
@@ -79,6 +81,7 @@ def _sin_lo_que_no_usa(problem_case: dict, config: dict) -> tuple[str, dict, lis
     palabras = [p for e in config["ecosistemas"].values() for p in e.get("palabras", [])]
     claves = {p: prov for prov, datos in config["proveedores"].items() for p in datos.get("claves", [])}
     partes, quitadas, dejadas = [], {}, []
+    palabra_de = {}  # fallo 104: la palabra con la que se busca cada nombre quitado
     for campo, original in _textos(problem_case).items():
         texto = _normalize_text(original)
         nombradas = [p for p in dict.fromkeys(palabras + list(claves)) if re.search(_palabra(p), texto)]
@@ -90,10 +93,15 @@ def _sin_lo_que_no_usa(problem_case: dict, config: dict) -> tuple[str, dict, lis
                 if opcion in NO_CUENTA and confianza >= decisiones.CONFIANZA_MINIMA:
                     texto = re.sub(_palabra(p), " ", texto)
                     quitadas[nombre] = opcion
+                    palabra_de[nombre] = p
                     if opcion == "la_deja" and p in claves and claves[p] not in dejadas:
                         dejadas.append(claves[p])
         partes.append(texto)
-    return " | ".join(partes), quitadas, dejadas
+    usadas = " | ".join(partes)
+    # Fallo 104: lo que otro campo nombra sin negarlo sigue contando, así que no va en «No cuenta». El 19 nov, Power BI
+    # salía a la vez en «Lo que ha pesado» (stack_tecnologico_actual) y en «No cuenta» (otro campo decía que no lo usan)
+    quitadas = {n: o for n, o in quitadas.items() if not re.search(_palabra(palabra_de[n]), usadas)}
+    return usadas, quitadas, dejadas
 
 
 
@@ -158,8 +166,11 @@ def _tarifa_migracion(e: dict) -> float:
             for fila in csv.DictReader(f, skipinitialspace=True):
                 if _normalize_text(fila.get("Perfil") or "") == _normalize_text(e.get("perfil_migracion", "")):
                     return float(fila[f"{e.get('nivel_migracion', 'Middle')} (€/h)"])
-    except (OSError, KeyError, ValueError):
-        pass
+    except (OSError, KeyError, ValueError) as exc:  # revisión: que se sepa que la migración va con la tarifa del yaml
+        logger.warning("[plataforma] No se pudo leer la tarifa de migración de %s (%s)", TARIFAS, exc)
+    logger.warning("[plataforma] %s %s no está en %s: la migración va a %s €/h (hiperescalares.yaml)",
+                   e.get("perfil_migracion", ""), e.get("nivel_migracion", "Middle"), TARIFAS,
+                   e.get("coste_hora_migracion_eur", 30))
     return float(e.get("coste_hora_migracion_eur", 30))
 
 
@@ -478,11 +489,12 @@ def mensaje_chat(resultado: dict, config: dict, problem_case: dict) -> str:
 
 
 def _inyectar(markdown: str) -> None:
-    """Escribe la sección en el informe (div content-platform), como hacen las demás secciones."""
-    if not REPORT_PATH.exists():
-        print(f"[plataforma] WARN: no existe {REPORT_PATH}")
+    """Escribe la sección en el informe (div content-platform), como hacen las demás secciones.
+    Fallo 116: es la primera sección de cada ejecución, así que el informe empieza aquí, desde la plantilla."""
+    if not utils.PLANTILLA_INFORME.exists():
+        print(f"[plataforma] WARN: no existe {utils.PLANTILLA_INFORME}")
         return
-    soup = parse_html(REPORT_PATH.read_text(encoding="utf-8"))
+    soup = parse_html(utils.PLANTILLA_INFORME.read_text(encoding="utf-8"))
     destino = soup.find("div", id=SECCION)
     if destino is None:
         print(f"[plataforma] WARN: div id='{SECCION}' no encontrado en el HTML")
@@ -525,6 +537,8 @@ def elegir_plataforma(problem_case: dict) -> dict:
         "value": rec["nombre"], "motivo": motivo, "decision": resultado["decision"],
         "puntos": {prov[c]["nombre"]: resultado["puntos"][c]["total"] for c in resultado["orden"]},
     }
+    if rec.get("region_espana"):  # fallo 78: lo lee contexto_cliente(); el 12 nov los agentes usaron West Europe
+        caso[utils.PLATAFORMA_OBJETIVO]["region"] = rec["region_espana"]
     if d:  # fallo 70: lo leen contexto_cliente() y la tabla de precios
         caso[utils.PLATAFORMA_OBJETIVO]["despliegue"] = d["opcion"]
     caso[utils.PLATAFORMA_OBJETIVO]["mensaje"] = mensaje_chat(resultado, config, problem_case)  # fallo 72: para el chat

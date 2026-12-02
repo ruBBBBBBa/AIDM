@@ -12,27 +12,32 @@
 #   (pruebas_modelos/comparar.py). «comparar.py --comprobar» dice si algún nombre no existe con tus claves.
 
 perfiles:
-  extraccion:       # JSON fiel a lo que dice el usuario, rápido y muchas veces (discovery)
-    - mistral/ministral-14b-2512
+  extraccion: # JSON fiel a lo que dice el usuario, rápido y muchas veces (discovery)
+    - cloudflare/@cf/mistralai/mistral-small-3.1-24b-instruct
+    - cloudflare/@cf/meta/llama-4-scout-17b-16e-instruct
     - gemini/gemini-3.5-flash-lite
-    - groq/openai/gpt-oss-20b
   calculo:
     - gemini/gemini-3.6-flash              # 4 nov: costes y equipo válidos
+    - gemini/gemini-3.5-flash-lite         # fallo 98
     - cloudflare/@cf/openai/gpt-oss-120b   # costes: bien el 3 nov, JSON roto el 4 nov
-    - sambanova/gemma-4-31B-it             # 9 nov: costes válidos en 6 s; con su ventana de 8K no vale para textos largos
   redaccion:        # texto largo y bien escrito, en el idioma del cliente (estructura, propuesta, perfiles)
-    - mistral/mistral-large-4
     - gemini/gemini-3.6-flash
+    - gemini/gemini-3.5-flash-lite         # fallo 98
     - cloudflare/@cf/openai/gpt-oss-120b   # en lugar de sambanova/DeepSeek-V3.1, retirado
+    - groq/openai/gpt-oss-120b
   tecnico:          # texto técnico largo, con mucha salida (las 7 fases del roadmap)
     - gemini/gemini-3.6-flash              # 3 nov: Gemini 3.8 Flash no respondió en ninguna fase (503 y 429)
+    - gemini/gemini-3.5-flash-lite         # fallo 98
     - cloudflare/@cf/openai/gpt-oss-120b
-    - mistral/mistral-large-4              # da 429 si se le llama seguido: mejor de última reserva
+    - groq/openai/gpt-oss-120b
   contexto_largo:   # leer mucho y resumirlo (el resumen de la propuesta)
     - gemini/gemini-3.5-flash-lite
-    - mistral/mistral-small-latest
+    - cloudflare/@cf/openai/gpt-oss-120b   # fallo 98: en lugar de mistral-small-latest (429); ventana de 128K
+    - groq/openai/gpt-oss-120b
+  posicionamiento:  # fallo 135: el cuadrante de la pantalla de espera, sin Gemini (su cupo es para el informe)
+    - groq/openai/gpt-oss-120b
+    - cloudflare/@cf/openai/gpt-oss-120b
   codigo:           # Terraform (solo con Infracost)
-    - mistral/codestral-latest
     - cloudflare/@cf/qwen/qwen2.5-coder-32b-instruct
   decision:         # el modelo decisorio (Jev/Laya); aún no lo usa ninguna tarea
     - mistral/ministral-8b-latest
@@ -64,12 +69,17 @@ tareas:
   roadmap_modelado: tecnico
   roadmap_ml: tecnico
   roadmap_bi: tecnico
+  resumen_secciones: contexto_largo   # fallo 132: la pestaña Resumen del informe (agents/resumen_secciones.py)
+  posicionamiento: posicionamiento    # fallo 135: el cuadrante de posicionamiento (agents/posicionamiento.py)
 
 # Reglas de cada proveedor, para todos sus modelos; las de «modelos:», más abajo, mandan sobre estas.
 # Con SambaNova y NVIDIA, LiteLLM hace 3 conexiones por cada intento (el cliente de OpenAI que usa por debajo reintenta
 # 2 veces por su cuenta, aunque se le diga que no): sin reintentos y con 100 s por conexión se queda en unos 5 minutos.
 # El 5 nov, MiniMax-M3.1-Flash, sin estas reglas, tardó 5.557 s en dar «timeout» (9 conexiones).
 proveedores:
+  # Fallo 96: peticiones_por_minuto es el máximo por minuto móvil a cada modelo; si se llega, la llamada espera su turno
+  # en vez de recibir el 429. Gemini gratis: 5 por minuto y modelo (GenerateRequestsPerMinutePerProjectPerModel-FreeTier)
+  gemini: {peticiones_por_minuto: 5}
   sambanova: {num_retries: 0, timeout: 100}    # 20 peticiones al día por modelo y 8.192 tokens de ventana (entrada y salida)
   nvidia_nim: {num_retries: 0, timeout: 100}   # unas 40 por minuto
 
@@ -82,6 +92,8 @@ modelos:
   
   cloudflare/@cf/openai/gpt-oss-120b: {max_tokens: 8192}         # 10.000 neuronas al día, para todos sus modelos; los costes gastaron 5.527
   cloudflare/@cf/qwen/qwen2.5-coder-32b-instruct: {max_tokens: 4096}
+  cloudflare/@cf/mistralai/mistral-small-3.1-24b-instruct: {max_tokens: 2048}
+  cloudflare/@cf/meta/llama-4-scout-17b-16e-instruct: {max_tokens: 2048}
 
 
 # Consumo de cada ejecución: al acabar el informe, el log resume las llamadas y los tokens de cada modelo (el que de
@@ -112,7 +124,11 @@ candidatos:
 
 # Cupos gratuitos al día. Groq y SambaNova cuentan por modelo; Cloudflare, en neuronas para todos sus modelos juntos.
 # Los de Gemini y Mistral se ven en AI Studio y en la consola de Mistral: si se ponen aquí, salen también.
+# Fallo 92: los de Gemini, además, se cuentan entre ejecuciones (data_structures/cupos_gemini.json, fuera de git): 20
+# peticiones al día por modelo en el plan gratuito, que vuelven a empezar a las 09:00 (medianoche en California).
 cupos:
+  # Fallo 99: por_ejecucion es lo que suele gastar una ejecución; si al empezar el informe quedan menos, el log avisa
+  gemini: {peticiones_dia: 20, reinicio: "09:00", por_ejecucion: 15}
   groq: {peticiones_dia: 1000, tokens_dia: 200000}
   sambanova: {peticiones_dia: 20}
   cloudflare:
