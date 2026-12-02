@@ -443,7 +443,7 @@
 </head>
 <body>
 <header class="top">
-  <div class="brand"><div class="orb" style="--s:26px"></div><b>AIDM</b><i></i><span>Discovery Agent para proyectos Data y AI</span></div>
+  <div class="brand"><div class="orb" style="--s:26px"></div><b>AIDM</b><i></i><span>Discovery Agent para proyectos Data & AI</span></div>
   <div class="right">
     <span class="chip" id="conn"><i class="led"></i><span class="ctx">Conectando</span></span>
     <span class="chip poc">Primera PoC</span>
@@ -507,7 +507,7 @@
       <div class="stat" id="stat"></div>
       <form id="form">
         <div class="box">
-          <textarea id="input" rows="1" placeholder="Describe tu proyecto de Data y AI" aria-label="Mensaje"></textarea>
+          <textarea id="input" rows="1" placeholder="Describe tu proyecto de Data & AI" aria-label="Mensaje"></textarea>
           <button id="send" class="primary" type="submit">Enviar</button>
         </div>
         <p class="hint">Intro para enviar. Mayús + Intro para un salto de línea.</p>
@@ -531,7 +531,7 @@
 
 <script src="/assets/js/cuadrante.js"></script>
 <script>
-const INTRO = "Describe la estructura y los requisitos de tu proyecto de Data y AI.";
+const INTRO = "Describe la estructura y los requisitos de tu proyecto de Data & AI.";
 const GROUPS = [
   ["Cliente", { nombre_del_cliente:"Cliente", "tamaño_empresa":"Tamaño de la empresa", sector:"Sector", tiene_equipo_datos:"Equipo de datos" }],
   ["Proyecto", { tipo_de_servicio:"Servicio solicitado", objetivo_del_proyecto:"Objetivo", enfoque_ai:"Enfoque de IA", kpis_de_exito:"KPIs de éxito", plazo_objetivo:"Plazo", restriccion_presupuestaria:"Presupuesto" }],
@@ -558,7 +558,7 @@ function setSheet(open) {
 function showHero() {
   const h = document.createElement("div"); h.id = "hero"; h.className = "hero";
   const o = document.createElement("div"); o.className = "orb"; o.style.setProperty("--s", "60px");
-  const t = document.createElement("h1"); t.textContent = "Cuéntame tu proyecto de Data y AI";
+  const t = document.createElement("h1"); t.textContent = "Cuéntame tu proyecto de Data & AI";
   const p = document.createElement("p"); p.textContent = "Te haré las preguntas necesarias para entender el caso y preparar una propuesta de solución a medida.";
   const c = document.createElement("div"); c.className = "chips";
   SUGGEST.forEach((s) => { const b = document.createElement("button"); b.type = "button"; b.textContent = s; b.onclick = () => { $("input").value = s; $("input").focus(); }; c.appendChild(b); });
