@@ -1,0 +1,15 @@
+.env
+.git
+.claude
+.planning
+**/__pycache__
+*.log
+ejecucionesViejas/
+pruebas_modelos/grabaciones/
+pruebas_modelos/resultados/
+modelo_decision/
+data_structures/informe_generado.html
+data_structures/posicionamiento.json
+data_structures/cupos_gemini.json
+probar.py
+*.gguf
