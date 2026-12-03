@@ -786,6 +786,56 @@ def _cambio() -> dict:
             "fuente": str(datos.get("fuente") or "")}
 
 
+# Fallo 138: una cantidad en GB o TB que pasa con creces del volumen mensual del caso. El 3 dic salieron Pub/Sub con
+# 450.000 GB, BigQuery con 1.400 TB y Dataplex con 1.400.000 GB para 1,2–1,5 TB al mes: un ×1000 en la cantidad.
+_VOLUMEN = re.compile(r"(\d[\d.,]*)\s*(pb|tb|gb)\b", re.IGNORECASE)
+_GB_DE = {"pb": 1_000_000, "tb": 1_000, "gb": 1}
+# GB o TB en cualquier parte de la unidad («GB ingeridos», «TB analizado»), pero no «GB-segundo» ni «GB-hora»
+_UNIDAD_DE_DATOS = re.compile(r"\b(tb|gb)\b(?![\s-]*(?:segundos?|horas?|seconds?|hours?))")
+
+
+def _veces_maximas_volumen() -> float:
+    """Fallo 138: cuántas veces el volumen mensual del caso puede valer una cantidad en GB o TB antes de avisar
+    (volumen_de_datos.veces_maximas en data_structures/costes.yaml); 20 si no está."""
+    try:
+        datos = (yaml.safe_load(COSTES_YAML.read_text(encoding="utf-8")) or {}).get("volumen_de_datos") or {}
+        return float(datos.get("veces_maximas") or 20)
+    except (OSError, yaml.YAMLError, ValueError, TypeError):
+        return 20.0
+
+
+def _volumen_en_gb(problem_case: dict | None) -> float:
+    """Fallo 138: la mayor cifra en GB, TB o PB de volumen_de_datos («1,2 TB a 1,5 TB mensuales» → 1.500), en GB; 0 si
+    el caso no da ninguna."""
+    cifras = [(_a_numero(n), u.lower()) for n, u in _VOLUMEN.findall(_valor_del_caso(problem_case, "volumen_de_datos"))]
+    return max((n * _GB_DE[u] for n, u in cifras if isinstance(n, (int, float))), default=0.0)
+
+
+def _cantidades_de_mas(componentes: list, problem_case: dict | None) -> list[tuple]:
+    """Fallo 138: (componente, cantidad al mes, volumen del caso, unidad) de los componentes en GB o TB cuya cantidad
+    pasa de `veces_maximas` veces el volumen mensual del caso; volumen y cantidad en la unidad del componente."""
+    volumen_gb = _volumen_en_gb(problem_case)
+    if not volumen_gb:
+        return []
+    veces = _veces_maximas_volumen()
+    salida = []
+    for c in componentes:
+        fila = PRECIOS_CLOUD.get(c.tarifa.strip().lower()) if c.tarifa else None
+        if fila:  # con fila de la tabla, el uso que dio el modelo, en la unidad de la fila
+            unidad, cantidad = fila["unidad"], c._cantidad or 0
+        elif c.periodicidad == "unico":  # una carga única no es un volumen mensual
+            continue
+        else:
+            unidad, cantidad = c.unidad, c.unidades / (12 if c.periodicidad == "anual" else 1)
+        m = _UNIDAD_DE_DATOS.search(_normalize_text(unidad))
+        if not m:
+            continue
+        por_unidad = _GB_DE[m.group(1)]
+        if cantidad * por_unidad > veces * volumen_gb:
+            salida.append((c, cantidad, volumen_gb / por_unidad, m.group(1).upper()))
+    return salida
+
+
 def _cargar_precios() -> dict[str, dict]:
     """Filas de bd/precios_cloud.csv por id. Una fila sin números válidos se salta y se avisa en el log. Fallo 87: una
     fila en otra moneda (las de AWS, en dólares) se pasa a euros al leerla, con el tipo fijo de costes.yaml."""
@@ -1383,6 +1433,15 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
                       f"{'cuesta' if uno else 'cada uno cuesta'} al mes más de un {PARTE_MAXIMA_AL_MES * 100:.0f} % del "
                       f"presupuesto del cliente ({_eur(presupuesto)}). {motivo_revisar}"
                       f"{'Va sumado' if uno else 'Van sumados'} en el total, que puede estar inflado.")
+
+    # Fallo 138: GB o TB que pasan con creces del volumen mensual que dijo el cliente (un ×1000 en la cantidad)
+    de_mas = _cantidades_de_mas(sumados, problem_case)
+    if de_mas:
+        detalle = _lista([f"{c.componente} ({_cifra(cantidad)} {unidad} al mes frente a los {_cifra(volumen)} {unidad} "
+                          "que dijo el cliente)" for c, cantidad, volumen, unidad in de_mas])
+        avisos.append(f"Ojo: revisa la cantidad de {escape(detalle)}: pasa de {_cifra(_veces_maximas_volumen())} veces "
+                      f"el volumen mensual del caso. {'Va sumado' if len(de_mas) == 1 else 'Van sumados'} en el total, "
+                      "que puede estar inflado.")
 
     if not componentes:
         avisos.append("Ojo: el total no incluye infraestructura, licencias, formación ni soporte, porque el modelo "

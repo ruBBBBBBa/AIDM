@@ -61,4 +61,28 @@ assert "Ojo: revisa la unidad de Azure Event Hubs (15M mensajes/día en piloto) 
 assert html.count("(revisar unidad)") == 1
 print("OK 3: Event Hubs a 45.000 €/mes sale «revisar unidad» con 600.000 € de presupuesto; Databricks, no")
 
+# 4) Fallo 138: GB o TB que pasan de 20 veces el volumen mensual del caso (1,2–1,5 TB) se avisan con las dos cifras;
+#    la unidad puede llevar el GB o el TB en cualquier parte, y GB-segundo, una carga única y lo que cabe no se avisan
+CASO = {"volumen_de_datos": {"description": "", "value": "1,2 TB a 1,5 TB mensuales, sobre todo de sensores IoT"}}
+volumen = CostEstimationReport(
+    componentes=[componente("Pub/Sub", 0.04, 450_000, "GB"),
+                 componente("BigQuery", 6.25, 1_400, "TB analizado"),
+                 componente("Dataplex", 0.001, 1_400_000, "GB gestionados en catalogación"),
+                 componente("Cloud Storage", 0.02, 1_500, "GB"),                      # el volumen del caso: no se avisa
+                 componente("Cloud Functions", 0.0000025, 90_000_000, "GB-segundo"),   # no es un volumen de datos
+                 {**componente("Carga inicial", 0.01, 50_000, "GB"), "periodicidad": "unico"},
+                 {**componente("Log Analytics", 0, 450_000, "GB"), "tarifa": "azure-log-analytics-ingesta"}],  # de la tabla
+    resumen_ejecutivo={"meses_proyecto": 6, "presupuesto_cliente_max_eur": 9_000_000_000, "justificacion": ""},
+    supuestos=[],
+)
+html = _format_cost_report(volumen, problem_case=CASO)
+assert "Pub/Sub (450.000 GB al mes frente a los 1.500 GB que dijo el cliente)" in html, html
+assert "BigQuery (1.400 TB al mes frente a los 1,50 TB que dijo el cliente)" in html
+assert "Dataplex (1.400.000 GB al mes frente a los 1.500 GB que dijo el cliente)" in html
+assert "Log Analytics (450.000 GB al mes frente a los 1.500 GB que dijo el cliente)" in html  # con fila de la tabla también
+assert "pasa de 20 veces el volumen mensual del caso" in html
+assert "Cloud Storage (1.500" not in html and "Cloud Functions (" not in html and "Carga inicial (" not in html
+assert "frente a los" not in _format_cost_report(volumen, problem_case={}), "sin volumen en el caso no hay con qué comparar"
+print("OK 4: 450.000 GB, 1.400 TB y 1.400.000 GB con 1,2–1,5 TB al mes salen con las dos cifras; GB-segundo, una carga única y lo que cabe, no")
+
 print("\nTodo bien: el fallo 51 está arreglado.")

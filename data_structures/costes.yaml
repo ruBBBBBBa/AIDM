@@ -6,3 +6,9 @@ cambio:
   usd_por_eur: 1.1052   # dólares por euro: tipo de referencia del BCE
   fecha: 2026-11-13
   fuente: https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html
+
+# Fallo 138: aviso cuando una cantidad en GB o TB pasa con creces del volumen mensual que dijo el cliente
+# (volumen_de_datos). El 3 dic, Pub/Sub salió con 450.000 GB, BigQuery con 1.400 TB y Dataplex con 1.400.000 GB
+# para 1,2–1,5 TB al mes. Se avisa si la cantidad es más de tantas veces ese volumen; se sigue sumando.
+volumen_de_datos:
+  veces_maximas: 20
