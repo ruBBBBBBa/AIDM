@@ -140,4 +140,46 @@ assert "Ojo: el total no incluye las horas de Business Intelligence Developer" i
 assert "Sin presupuestar, porque no tienen tarifa" in resultado.team_profiles
 print("OK 7: la tarea de perfiles usa el catálogo de la tabla y el informe completo avisa de lo que no se suma")
 
+# 8) Fallo 141: un perfil o una función que no está en la tabla pasa al perfil con el que encajan sus palabras (columna
+#    Cubre de bd/costes_perfil.csv), con la tarifa del perfil base, su etiqueta y una fila cada uno; si encajan varios, o
+#    ninguno, se queda sin tarifa (y el aviso dice los candidatos)
+INVENTADOS = EquipoEstimado(
+    perfiles=[PerfilEquipo(perfil="Especialista en integración de sensores IoT (configuración de gateways, protocolos MQTT/HTTPS…)",
+                           nivel="Senior", horas_mes=80),
+              PerfilEquipo(perfil="Cloud Security Specialist", nivel="Middle", horas_mes=40),
+              PerfilEquipo(perfil="Consultor de cumplimiento y seguridad", nivel="Middle", horas_mes=20)],
+    meses_min=4, meses_max=4,
+    funciones_sin_tarifa=[{"funcion": "Consultor de cumplimiento GDP: revisión de la normativa", "horas_mes": 30, "nivel": "senior"},
+                          {"funcion": "Ingeniero de API para la pasarela del cliente", "horas_mes": 50},
+                          {"funcion": "Soporte funcional del ERP", "horas_mes": 10},
+                          {"funcion": "Experto en cumplimiento (equipo del cliente)", "horas_mes": 8}])
+assert [(p.perfil, p._funcion) for p in INVENTADOS.perfiles] == [
+    ("Data Engineer", "Especialista en integración de sensores IoT"),
+    ("Data Security Specialist", "Cloud Security Specialist"),
+    ("Consultor de cumplimiento y seguridad", ""),                 # encaja con dos perfiles: no se toca
+    ("Data Governance Specialist", "Consultor de cumplimiento GDP"),   # la etiqueta, hasta el «:»
+    ("Data Engineer", "Ingeniero de API para la pasarela del cliente")], INVENTADOS.perfiles
+assert [p.nivel for p in INVENTADOS.perfiles] == ["Senior", "Middle", "Middle", "Senior", "Middle"], \
+    "el perfil, con el nivel del modelo; la función, con el suyo («senior») o Middle si no dio ninguno"
+assert [f.funcion for f in INVENTADOS.funciones_sin_tarifa] == ["Soporte funcional del ERP",
+                                                                 "Experto en cumplimiento (equipo del cliente)"]
+calculo = _calcular_equipo(INVENTADOS, tarifas)
+assert "| Data Engineer (Especialista en integración de sensores IoT) | Senior | 80 | 45 €/h | 3.600 € |" in calculo["texto"], calculo["texto"]
+assert "| Data Engineer (Ingeniero de API para la pasarela del cliente) | Middle | 50 | 30 €/h | 1.500 € |" in calculo["texto"]
+assert "(configuración" not in calculo["texto"] and "| Data Governance Specialist (Consultor de cumplimiento GDP) | Senior | 30 | 55 €/h |" in calculo["texto"], \
+    "la etiqueta se corta en el primer «(» o «:»: sin paréntesis anidados"
+assert calculo["texto"].count("Data Engineer (") == 2, "dos funciones en el mismo perfil: dos filas, sin sumar horas"
+assert "Consultor de cumplimiento y seguridad (Middle, 20 h/mes) (encaja con varios perfiles de la tabla: " \
+       "Data Governance Specialist, Data Security Specialist)" in calculo["texto"], calculo["texto"]
+assert calculo["horas_sin_tarifa"] == 20 + 10, "solo el de dos candidatos y el soporte del ERP quedan sin tarifa"
+assert ec.perfiles_que_encajan("Experto funcional en Mecalux Easy WMS y pasarelas Webfleet") == []
+assert ec.perfiles_que_encajan("Ingeniero de sensores") == ["Data Engineer"], "los plurales valen: sensor → sensores"
+assert ec.perfiles_que_encajan("Analista de KPIs y APIs") == ["Data Engineer", "Data Analyst/BI"], "palabras cortas, con «s» final"
+assert ec.perfiles_que_encajan("Ingeniero cloud") == ["Platform Engineer"] == ec.perfiles_que_encajan("FinOps y redes")
+assert ec.perfiles_que_encajan("Arquitecto de datos") == ["Data Architect"] and ec.perfiles_que_encajan("Data quality") == ["Data Quality Analyst"]
+assert ec.perfiles_que_encajan("Generative AI") == ["Gen-AI Specialist"] and ec.perfiles_que_encajan("Apiary") == []
+assert ec.perfiles_que_encajan("Rapidez") == [] and ec.perfiles_que_encajan("Gestión de la API") == ["Data Engineer"]
+assert "Data Engineer: integración" in perfiles and "usa el perfil más cercano" in perfiles
+print("OK 8: integración de sensores → Data Engineer, GDP → Data Governance, «Cloud Security» → Data Security; con dos candidatos o ninguno, sin tarifa")
+
 print("\nTodo bien: el fallo 37 está arreglado (en la parte que se puede comprobar sin el LLM real).")

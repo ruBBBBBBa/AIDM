@@ -296,6 +296,47 @@ def _notas_de_tarifa() -> dict[str, str]:
                 for fila in csv.DictReader(f, skipinitialspace=True) if (fila.get("Nota") or "").strip()}
 
 
+# Fallo 141: el equipo se inventaba perfiles que no están en la tabla («Especialista en integración de sensores IoT»,
+# «Consultor de cumplimiento GDP») y salían sin tarifa. La columna Cubre de bd/costes_perfil.csv dice, con palabras
+# separadas por «|», qué trabajo hace cada perfil. Una palabra de 3 letras o menos (api, bi, iot) solo vale entera, con
+# una «s» final opcional (apis, kpis); las demás, al principio de palabra, para que valgan los plurales (sensor →
+# sensores). Se sustituye solo si el nombre encaja con UN perfil; con varios, queda sin tarifa y el aviso dice cuáles.
+def _cubre_de_tarifas() -> dict[str, list[str]]:
+    """{perfil: palabras de su columna Cubre}; vacío si no hay CSV o la columna."""
+    if not CSV_TARIFAS.exists():
+        return {}
+    with open(CSV_TARIFAS, encoding="utf-8-sig", newline="") as f:
+        filas = list(csv.DictReader(f, skipinitialspace=True))
+    return {(fila.get("Perfil") or "").strip(): [p.strip() for p in (fila.get("Cubre") or "").split("|") if p.strip()]
+            for fila in filas if (fila.get("Perfil") or "").strip()}
+
+
+CUBRE_DE_PERFILES = {perfil: palabras for perfil, palabras in _cubre_de_tarifas().items() if palabras}
+_PATRON_CUBRE = {perfil: re.compile("|".join((rf"\b{re.escape(_normalize_text(w))}s?\b" if len(w) <= 3 else
+                                              rf"\b{re.escape(_normalize_text(w))}") for w in palabras))
+                 for perfil, palabras in CUBRE_DE_PERFILES.items()}
+_CLAVES_PERFIL = {_clave_perfil(p) for p in PERFILES_CON_TARIFA}
+
+
+def perfiles_que_encajan(texto: str) -> list[str]:
+    """Fallo 141: los perfiles de la tabla cuya columna Cubre encaja con el nombre de un perfil o una función."""
+    normalizado = _normalize_text(texto or "")
+    return [perfil for perfil, patron in _PATRON_CUBRE.items() if patron.search(normalizado)]
+
+
+def _etiqueta(nombre: str) -> str:
+    """Fallo 141: el nombre que dio el modelo hasta su primer «(» o «:» (sin el detalle, que quedaría anidado en el
+    paréntesis de la sustitución): «Especialista en integración (gateways, MQTT…)» → «Especialista en integración»."""
+    corto = re.split(r"[(:]", nombre or "", maxsplit=1)[0].strip()
+    return corto or (nombre or "").strip()
+
+
+def _encaja_con_varios(texto: str) -> str:
+    """Fallo 141: « (encaja con varios perfiles de la tabla: A, B)» si el nombre no se puede asignar a uno solo."""
+    candidatos = perfiles_que_encajan(texto)
+    return f" (encaja con varios perfiles de la tabla: {', '.join(candidatos)})" if len(candidatos) > 1 else ""
+
+
 # Fallo 118: la gestión del proyecto tiene perfil en la tabla. El 21 nov el equipo la llamó «Gestión del Proyecto y
 # Coordinación del Servicio (Project Management / Scrum Master)» y salió «sin tarifa». Solo se reconocen nombres que
 # dicen gestión, jefatura o dirección del proyecto; «Data Product Manager» es otro perfil
@@ -309,6 +350,7 @@ def _es_gestion_de_proyecto(nombre: str) -> bool:
 
 
 class PerfilEquipo(BaseModel):
+    _funcion: str = PrivateAttr(default="")  # fallo 141: el nombre que dio el modelo, si se sustituyó por uno de la tabla
     # El enum va solo en el esquema que ve el modelo. Python acepta cualquier nombre para no perder el
     # equipo entero por uno mal escrito: el que no tenga tarifa se marca y se avisa junto al total.
     perfil: str = Field(
@@ -325,10 +367,13 @@ class PerfilEquipo(BaseModel):
 class FuncionSinTarifa(BaseModel):
     funcion: str = Field(description="Trabajo de una persona que no encaja en ningún perfil de la tabla de tarifas "
                                      "(por ejemplo, un experto en un programa concreto del cliente). Si lo hace "
-                                     "personal del propio cliente, el nombre termina en «(equipo del cliente)»")  # 118, 136
+                                     "personal del propio cliente, el nombre termina en «(equipo del cliente)»; si lo hace "
+                                     "un proveedor, fabricante u otro tercero, en «(tercero)»")  # 118, 136, 141
     horas_mes: int = Field(default=0, description="Horas al mes que necesita en el desarrollo")
     # Fallo 55: como los perfiles, con las horas de la implantación aparte; antes el modelo partía la función en dos
     horas_mes_implantacion: int = Field(default=0, description="Horas al mes en la implantación; 0 si no participa")
+    # Fallo 141: si la función se asigna a un perfil de la tabla (columna Cubre), entra con este nivel; sin él, Middle
+    nivel: str = Field(default="", description="Opcional: Junior, Middle o Senior, el nivel que pide esta función")
 
 
 # Fallo 136: una función que hace el personal del propio cliente («Soporte de redes de las tiendas (Equipo Técnico del
@@ -341,6 +386,16 @@ _DEL_CLIENTE = re.compile(r"\b(?:equipo|personal|plantilla|departamento|area|it|
 
 def es_del_cliente(funcion: str) -> bool:
     return bool(_DEL_CLIENTE.search(_normalize_text(funcion or "")))
+
+
+# Fallo 141: lo que hace un proveedor o fabricante («Experto funcional en Mecalux Easy WMS», 3 dic) no es de Inetum ni del
+# cliente: se lista aparte, «por presupuestar con el proveedor», sin tarifa de Inetum y sin dejar el encaje provisional
+_DE_TERCEROS = re.compile(r"\b(?:terceros?|externos?|externas?|proveedor(?:es)?|fabricantes?|vendors?|suppliers?|"
+                          r"third[- ]party)\b")
+
+
+def es_de_terceros(funcion: str) -> bool:
+    return bool(_DE_TERCEROS.search(_normalize_text(funcion or "")))
 
 
 def _funcion_y_fase(nombre: str) -> tuple[str, str | None]:
@@ -391,6 +446,7 @@ class _EquipoDeUnAlcance(BaseModel):
         for f in funciones:
             nombre, fase = _funcion_y_fase(f.funcion)
             union = unidas.setdefault(_normalize_text(nombre), FuncionSinTarifa(funcion=nombre))
+            union.nivel = union.nivel or f.nivel  # fallo 141
             if fase == "implantacion":
                 horas_dev, horas_impl = 0, max(f.horas_mes, f.horas_mes_implantacion)
             else:
@@ -414,6 +470,34 @@ class _EquipoDeUnAlcance(BaseModel):
             self.perfiles.append(PerfilEquipo(perfil=PROJECT_MANAGER, nivel="Middle", horas_mes=f.horas_mes,
                                               horas_mes_implantacion=f.horas_mes_implantacion))
         self.funciones_sin_tarifa = [f for f in self.funciones_sin_tarifa if f not in gestion]
+        return self
+
+    @model_validator(mode="after")
+    def _perfil_de_la_tabla(self):
+        """Fallo 141: un perfil o una función que no está en la tabla pasa al perfil de la tabla con el que encajan sus
+        palabras (columna Cubre), si es uno solo: filas separadas, con su etiqueta y la tarifa del perfil. Una función
+        entra con el nivel que dio el modelo, o Middle si no dio ninguno. Las del cliente y las de terceros no se tocan."""
+        for p in self.perfiles:
+            if _clave_perfil(p.perfil) in _CLAVES_PERFIL:
+                continue
+            encajan = perfiles_que_encajan(p.perfil)
+            if len(encajan) == 1:
+                logger.info("El perfil «%s» no está en la tabla: encaja solo con %s", p.perfil, encajan[0])
+                p._funcion, p.perfil = _etiqueta(p.perfil), encajan[0]
+        asignadas = []
+        for f in self.funciones_sin_tarifa:
+            if es_del_cliente(f.funcion) or es_de_terceros(f.funcion):
+                continue
+            encajan = perfiles_que_encajan(f.funcion)
+            if len(encajan) == 1:
+                nivel = next((n for n in ("Junior", "Middle", "Senior") if n.lower() == f.nivel.strip().lower()), "Middle")
+                logger.info("La función «%s» encaja solo con %s: va con su tarifa (nivel %s)", f.funcion, encajan[0], nivel)
+                nuevo = PerfilEquipo(perfil=encajan[0], nivel=nivel, horas_mes=f.horas_mes,
+                                     horas_mes_implantacion=f.horas_mes_implantacion)
+                nuevo._funcion = _etiqueta(f.funcion)
+                self.perfiles.append(nuevo)
+                asignadas.append(f)
+        self.funciones_sin_tarifa = [f for f in self.funciones_sin_tarifa if f not in asignadas]
         return self
 
 
@@ -512,6 +596,8 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
     falta_dev = falta_impl = 0  # horas al mes sin tarifa, por fase
     for p in equipo.perfiles:
         nombre = p.perfil.strip().replace("|", "/")  # una barra rompería la tabla
+        if p._funcion:  # fallo 141: el perfil de la tabla con la función entre paréntesis
+            nombre += f" ({p._funcion.strip().replace('|', '/')})"
         tarifa = tarifas.get((_clave_perfil(p.perfil), p.nivel.lower()))
         h_impl = max(p.horas_mes_implantacion, 0) if con_fases else 0
         if tarifa is None:
@@ -519,7 +605,7 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
             filas.append(f"| {nombre} | {p.nivel} | sin tarifa | {p.horas_mes} | {h_impl} |" if con_fases
                          else f"| {nombre} | {p.nivel} | {p.horas_mes} | sin tarifa | no se suma |")
             no_sumados.append(f"{nombre} ({p.nivel}, {p.horas_mes} h/mes"
-                              + (f" y {h_impl} h/mes en implantación)" if h_impl else ")"))
+                              + (f" y {h_impl} h/mes en implantación)" if h_impl else ")") + _encaja_con_varios(p.perfil))
             falta_dev += max(p.horas_mes, 0)
             falta_impl += h_impl
             continue
@@ -568,6 +654,7 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
     # Funciones que el agente no pudo asignar a un perfil con tarifa: tampoco se suman
     # Fallo 55: cada una con sus horas en el desarrollo y en la implantación, como los perfiles
     del_cliente = []  # fallo 136: las del personal del cliente, aparte
+    de_terceros = []  # fallo 141: las de un proveedor o fabricante, aparte
     for f in equipo.funciones_sin_tarifa:
         nombre = f.funcion.strip().replace("|", "/")
         if not nombre:
@@ -584,7 +671,10 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
         if es_del_cliente(nombre):
             del_cliente.append(texto)
             continue
-        no_sumados.append(texto)
+        if es_de_terceros(nombre):
+            de_terceros.append(texto)
+            continue
+        no_sumados.append(texto + _encaja_con_varios(nombre))
         falta_dev += h_dev
         falta_impl += h_impl
     if no_sumados:
@@ -592,12 +682,15 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
     if del_cliente:
         lineas += ["", "A cargo del cliente (dedicación de su propio equipo; no es coste de Inetum ni se presupuesta): "
                        f"{'; '.join(del_cliente)}."]
+    if de_terceros:
+        lineas += ["", "Horas de terceros, por presupuestar con el proveedor (no son tarifa de Inetum ni del cliente): "
+                       f"{'; '.join(de_terceros)}."]
     # Fallo 42 (C16): para el encaje, un mínimo por lo que falta, a la tarifa más baja de la tabla
     tarifa_minima = min(tarifas.values(), default=0.0)
     falta_min = tarifa_minima * (falta_dev * dev_min + falta_impl * meses_impl)
     falta_max = tarifa_minima * (falta_dev * dev_max + falta_impl * meses_impl)
     return {"mensual": mensual_dev, "total_min": total_min, "total_max": total_max,
-            "meses_min": meses_min, "meses_max": meses_max, "no_sumados": no_sumados, "del_cliente": del_cliente,
+            "meses_min": meses_min, "meses_max": meses_max, "no_sumados": no_sumados, "del_cliente": del_cliente, "de_terceros": de_terceros,
             "meses_implantacion": meses_impl, "desarrollo_min": desarrollo_min, "desarrollo_max": desarrollo_max,
             "implantacion": implantacion,
             "horas_sin_tarifa": falta_dev, "horas_sin_tarifa_impl": falta_impl, "tarifa_minima": tarifa_minima,
@@ -2181,7 +2274,11 @@ def run_estimation_crew(
     catalogo_perfiles = (
         "Nombra cada perfil con uno de estos, tal cual, porque son los que tienen tarifa en la empresa: "
         f"{', '.join(PERFILES_CON_TARIFA)}. Es un catálogo para elegir, no una lista que haya que cubrir. "
-        "Si hace falta trabajo de una persona que no encaja en ninguno (por ejemplo, un experto en un programa concreto "
+        # Fallo 141: antes de decir que no encaja, el más cercano (columna Cubre de la tabla)
+        + ("Qué trabajo cubre cada uno: " + "; ".join(f"{p}: {', '.join(w)}" for p, w in CUBRE_DE_PERFILES.items())
+           + ". Si el trabajo de una persona tiene otro nombre (integración de sensores, cumplimiento GDPR), usa el perfil "
+           "más cercano, tal cual, en lugar de inventar uno. " if CUBRE_DE_PERFILES else "")
+        + "Solo si ningún perfil puede hacer el trabajo de una persona (por ejemplo, un experto en un programa concreto "
         "del cliente), dilo aparte como función sin perfil en la tabla de tarifas, con sus horas al mes; no inventes un "
         "perfil para ella. "
         # Fallo 118: la gestión del proyecto tiene perfil; sus horas las decide el agente, no Python
@@ -2250,6 +2347,9 @@ def run_estimation_crew(
             # Fallo 136: el trabajo del personal del cliente no es coste de Inetum
             "Si una función la hace el personal del propio cliente (su equipo de IT, por ejemplo), termina su nombre "
             "con «(equipo del cliente)»: no se presupuesta, se lista aparte como dedicación del cliente. "
+            # Fallo 141: lo que hace un proveedor o fabricante
+            "Si la hace un proveedor, fabricante u otro tercero, termina su nombre con «(tercero)»: no es coste de Inetum "
+            "ni del cliente, y se lista aparte para presupuestarla con el proveedor. "
             "Para cada perfil indica: su nombre exacto en la tabla de tarifas (primera columna), "
             "el nivel (Junior/Middle/Senior) y las horas al mes en el desarrollo (horas_mes) y en la implantación "
             "(horas_mes_implantacion), con 0 en la fase en la que no participe. 160 horas al mes es jornada completa: úsala solo para "
