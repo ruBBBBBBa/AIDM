@@ -129,6 +129,27 @@ Para guardar la salida de la consola en un archivo:
 
 > **Los logs llevan datos del cliente:** no se suben al repo (están en el `.gitignore`) ni a ningún otro sitio.
 
+### Arrancar con Docker
+
+Levanta la web (FastAPI), Postgres con pgvector y el modelo de decisión (llama-server) con un solo comando.
+
+1. En el `.env` (que Docker lee pero no mete en la imagen) añade, además de las claves:
+   - `POSTGRES_PASSWORD`: la contraseña de la base de datos.
+   - `AIDM_MODELO_DIR`: la carpeta con `model-Q8_0.gguf`, que se monta en solo lectura.
+2. Desde la raíz del repo:
+
+```bash
+docker compose up -d --build
+```
+
+La web queda en `http://localhost:8000`. `compose.override.yaml` monta el repo en `/app` y guarda el log de cada día en
+`ejecucion_web_AAAA-MM-DD.log`, fuera de git y con datos de clientes, como cualquier log.
+
+- Parar: `docker compose down` (los datos de Postgres siguen en el volumen `aidm-datos`).
+- Tests, sin llamar a modelos: `docker compose run --rm app python tests/ejecutar_todos.py`.
+- Las versiones de `requirements.txt` están fijadas con las de `aidmENV`. Con litellm 1.112 cada llamada se registraba dos
+  veces: si subes una versión, pasa los tests antes (`test_gateway.py`).
+
 ### Qué pasa en una sesión
 
 ```

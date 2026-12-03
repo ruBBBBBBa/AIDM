@@ -651,4 +651,13 @@ assert gateway._num_reintentos(kwargs={"model": "gemini/gemini-3.6-flash"},
 assert gateway.motivo_sin_reintento("groq/openai/gpt-oss-20b", Exception("429 Too Many Requests")) == ""
 print("OK 16: Mistral con 429 y Gemini con 503 pasan a la reserva sin reintentar; los demás errores siguen reintentándose")
 
+# 17) Fallo 137: con reservas, cada llamada deja UNA línea (litellm 1.112 la registraba dos veces y el consumo y el cupo
+# de Gemini contaban el doble; requirements.txt fija la versión)
+log = io.StringIO()
+with contextlib.redirect_stdout(log):
+    gateway.completar(gateway.modelo("arquitectura"), [{"role": "user", "content": "hola"}], mock_response="ok")
+lineas = [l for l in log.getvalue().splitlines() if l.startswith("[gateway] arquitectura · ")]
+assert len(lineas) == 1 and "→ reserva" not in lineas[0], log.getvalue()
+print("OK 17: una llamada con reservas deja una sola línea en el log, sin reserva inventada")
+
 print("\nTodo bien: el gateway de modelos funciona (en la parte que se puede comprobar sin el LLM real).")
