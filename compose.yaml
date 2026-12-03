@@ -43,6 +43,11 @@ services:
       - "8090:8090"
     volumes:
       - ${AIDM_MODELO_DIR}:/models:ro
+    healthcheck:  # la imagen comprueba el puerto 8080 por defecto; aquí escucha en el 8090
+      test: ["CMD", "curl", "-f", "http://localhost:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   aidm-datos:
