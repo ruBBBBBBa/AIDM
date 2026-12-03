@@ -26,7 +26,7 @@ import gateway
 from utils import (_CANTIDAD_RE, _IMPORTE as _IMPORTE_CLIENTE, _make_agent, _normalize_text, _valor_cantidad, build_llm,
                    contexto_cliente, es_valor_de_relleno, load_agents_config, md_to_html,
                    necesita_puerta_de_enlace, PUERTA_DE_ENLACE, regla_integration_runtime,
-                   regla_puerta_de_enlace)
+                   regla_puerta_de_enlace, sin_otros_alfabetos)
 
 logger = logging.getLogger("aidm")
 
@@ -235,6 +235,13 @@ class ComponenteCoste(BaseModel):
     @classmethod
     def _numerico(cls, valor: Any) -> Any:
         return _a_numero(valor)
+
+    @field_validator("componente", "unidad", "referencia", mode="after")
+    @classmethod
+    def _sin_otros_alfabetos(cls, valor: str) -> str:
+        """Fallo 142: el 3 dic, «e 히strico» salió en la referencia de un componente: estos textos no pasan por md_to_html,
+        que es donde se quitan (fallo 80) los caracteres de otro alfabeto que se le escapan al modelo."""
+        return sin_otros_alfabetos(valor)
 
     @field_validator("categoria", mode="before")
     @classmethod

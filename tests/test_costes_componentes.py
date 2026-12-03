@@ -135,4 +135,17 @@ assert "NO lo incluyas como componente" in costes and "no lo añadas como compon
 assert "sku" not in costes and "coste_sin_equipo" not in costes
 print("OK 8: la tarea pide un importe por componente, sin el equipo ni la contingencia como componentes")
 
+# 9) Fallo 142: un carácter de otro alfabeto en el componente, la unidad o la referencia se quita (el 3 dic, «e 히strico»);
+#    un texto escrito entero en ese alfabeto se deja como está
+extraño = {**componente("Cloud Storage 少量", "infraestructura", 100, "mensual"),
+           "unidad": "GB 히", "referencia": "Almacenamiento de logs brutos e 히strico de 1,4 TB mensuales"}
+c = ComponenteCoste(**extraño)
+assert (c.componente, c.unidad) == ("Cloud Storage ", "GB ") and "히" not in c.referencia, c
+assert "e strico de 1,4 TB mensuales" in c.referencia
+html = _format_cost_report(informe([extraño]))
+assert "히" not in html and "少量" not in html
+entero = "이것은 한국어로 쓴 설명입니다. 이것은 한국어로 쓴 설명입니다."
+assert ComponenteCoste(**{**componente("X", "infraestructura", 1, "mensual"), "referencia": entero}).referencia == entero
+print("OK 9: los caracteres sueltos de otro alfabeto se quitan del componente, la unidad y la referencia; un texto entero en ese alfabeto se respeta")
+
 print("\nTodo bien: el fallo 32 está arreglado (en la parte que se puede comprobar sin el LLM real).")
