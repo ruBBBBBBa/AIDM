@@ -14,7 +14,7 @@ services:
       decision:
         condition: service_started
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8000), 3)"]  # sin llamar a la web: no ensucia el log
       interval: 30s
       timeout: 5s
       retries: 3
