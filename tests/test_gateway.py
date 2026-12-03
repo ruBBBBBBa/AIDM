@@ -99,7 +99,7 @@ assert llm.model == PERFILES["calculo"][0] and llm.is_litellm
 assert llm.additional_params["metadata"] == {"aidm_tarea": "costes"}
 reservas = llm.additional_params["fallbacks"]
 assert [r["model"] for r in reservas] == PERFILES["calculo"][1:]
-assert {"model": "sambanova/gemma-4-31B-it", "num_retries": 0, "timeout": 100} in reservas  # la regla de SambaNova
+assert {"model": "cloudflare/@cf/openai/gpt-oss-120b", "num_retries": 2, "timeout": 300, "max_tokens": 8192} in reservas  # las reglas de la reserva
 assert llm.timeout == 300  # sin tope, el 3 nov el equipo esperó 2 × 600 s a Gemini
 assert gateway.parametros("cloudflare/@cf/openai/gpt-oss-120b") == {"num_retries": 2, "timeout": 300, "max_tokens": 8192}
 assert gateway.build_llm("gemini/gemini-3.6-flash").is_litellm
