@@ -1,0 +1,474 @@
+
+"""Almacenamiento de AIDM: PostgreSQL o archivos locales."""
+
+import json
+import os
+
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+
+URL = os.getenv("AIDM_DB_URL", "").strip()
+_pool = None
+
+
+def _conexion():
+    """Obtiene una conexión del pool PostgreSQL."""
+    global _pool
+
+    if _pool is None:
+        _pool = ConnectionPool(
+            URL,
+            min_size=1,
+            max_size=10,
+            open=True,
+        )
+
+    return _pool.connection()
+
+
+def leer_caso(sesion: str | None) -> dict:
+    """Recupera los datos del Discovery de una sesión."""
+    if not URL:
+        import utils
+        return json.loads(
+            utils.PROBLEM_CASE_PATH.read_text(encoding="utf-8")
+        )
+
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT datos FROM casos WHERE sesion_id = %s",
+            (sesion,),
+        ).fetchone()
+
+    return fila[0] if fila else {}
+
+
+def guardar_caso(sesion: str | None, datos: dict) -> None:
+    """Guarda las respuestas del Discovery de una sesión."""
+    if not URL:
+        import utils
+        utils.PROBLEM_CASE_PATH.write_text(
+            json.dumps(datos, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            UPDATE casos
+            SET datos = %s, actualizado = now()
+            WHERE sesion_id = %s
+            """,
+            (Jsonb(datos), sesion),
+        )
+
+
+def crear_sesion() -> str:
+    """Crea una sesión nueva con un caso inicial independiente."""
+    import uuid
+    from pathlib import Path
+
+    plantilla = (
+        Path(__file__).resolve().parent
+        / "data_structures"
+        / "problem_case_recovery.json"
+    )
+
+    datos = json.loads(plantilla.read_text(encoding="utf-8"))
+    nueva_sesion = str(uuid.uuid4())
+
+    if not URL:
+        # En modo archivos, AIDM conserva su comportamiento actual.
+        # La independencia real de sesiones requiere PostgreSQL.
+        return nueva_sesion
+
+    with _conexion() as con:
+        con.execute(
+            "INSERT INTO sesiones (id) VALUES (%s)",
+            (nueva_sesion,),
+        )
+        con.execute(
+            "INSERT INTO casos (sesion_id, datos) VALUES (%s, %s)",
+            (nueva_sesion, Jsonb(datos)),
+        )
+
+    return nueva_sesion
+
+
+def existe_sesion(sesion: str) -> bool:
+    """Comprueba si una sesión existe en PostgreSQL."""
+    if not URL:
+        return bool(sesion)
+
+    with _conexion() as con:
+        fila = con.execute(
+            "SELECT 1 FROM sesiones WHERE id = %s",
+            (sesion,),
+        ).fetchone()
+
+    return fila is not None
+
+
+def anadir_mensaje(sesion: str, rol: str, texto: str) -> None:
+    """Guarda un mensaje del chat asociado a una sesión."""
+    if rol not in ("user", "assistant"):
+        raise ValueError("El rol debe ser 'user' o 'assistant'")
+
+    if not URL:
+        # El historial sigue gestionándose como hasta ahora.
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            INSERT INTO mensajes (sesion_id, orden, rol, texto)
+            SELECT %s, COALESCE(MAX(orden), 0) + 1, %s, %s
+            FROM mensajes
+            WHERE sesion_id = %s
+            """,
+            (sesion, rol, texto, sesion),
+        )
+
+
+def leer_mensajes(sesion: str) -> list[dict]:
+    """Recupera los mensajes de una sesión en orden."""
+    if not URL:
+        return []
+
+    with _conexion() as con:
+        filas = con.execute(
+            """
+            SELECT rol, texto
+            FROM mensajes
+            WHERE sesion_id = %s
+            ORDER BY orden
+            """,
+            (sesion,),
+        ).fetchall()
+
+    return [
+        {"role": rol, "content": texto}
+        for rol, texto in filas
+    ]
+
+
+
+def empezar_informe(sesion: str) -> str | None:
+    """Crea un informe en cola para una sesión."""
+    if not URL:
+        return None
+
+    with _conexion() as con:
+        fila = con.execute(
+            """
+            INSERT INTO informes (sesion_id, estado)
+            VALUES (%s, 'en_cola')
+            RETURNING id
+            """,
+            (sesion,),
+        ).fetchone()
+
+    return str(fila[0])
+
+
+def ultimo_informe(sesion: str) -> dict | None:
+    """Obtiene el último informe de una sesión."""
+    if not URL:
+        return None
+
+    with _conexion() as con:
+        fila = con.execute(
+            """
+            SELECT id, estado, fraccion, texto_progreso,
+                   avisos, posicionamiento, html,
+                   nombre_archivo, error, empezado, terminado
+            FROM informes
+            WHERE sesion_id = %s
+            ORDER BY empezado DESC, id DESC
+            LIMIT 1
+            """,
+            (sesion,),
+        ).fetchone()
+
+    if fila is None:
+        return None
+
+    columnas = [
+        "id", "estado", "fraccion", "texto_progreso",
+        "avisos", "posicionamiento", "html",
+        "nombre_archivo", "error", "empezado", "terminado"
+    ]
+
+    return dict(zip(columnas, fila))
+
+
+def marcar_informe(
+    sesion: str,
+    estado: str,
+    error: str | None = None,
+) -> None:
+    """Actualiza el estado del último informe."""
+    estados_validos = {"en_cola", "generando", "hecho", "error"}
+
+    if estado not in estados_validos:
+        raise ValueError(f"Estado no válido: {estado}")
+
+    if not URL:
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            UPDATE informes
+            SET estado = %s,
+                error = %s,
+                terminado = CASE
+                    WHEN %s IN ('hecho', 'error') THEN now()
+                    ELSE NULL
+                END
+            WHERE id = (
+                SELECT id
+                FROM informes
+                WHERE sesion_id = %s
+                ORDER BY empezado DESC, id DESC
+                LIMIT 1
+            )
+            """,
+            (estado, error, estado, sesion),
+        )
+
+
+
+def leer_html(sesion: str | None) -> str:
+    """Recupera el HTML del informe de una sesión."""
+    if not URL:
+        from pathlib import Path
+
+        ruta = (
+            Path(__file__).resolve().parent
+            / "data_structures"
+            / "informe_generado.html"
+        )
+
+        if ruta.exists():
+            return ruta.read_text(encoding="utf-8")
+        return ""
+
+    informe = ultimo_informe(sesion)
+    return (informe or {}).get("html") or ""
+
+
+
+
+def guardar_html(sesion: str | None, html: str) -> None:
+    """Guarda el HTML del último informe."""
+    if not URL:
+        from pathlib import Path
+
+        ruta = (
+            Path(__file__).resolve().parent
+            / "data_structures"
+            / "informe_generado.html"
+        )
+
+        ruta.write_text(html, encoding="utf-8")
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            UPDATE informes
+            SET html = %s
+            WHERE id = (
+                SELECT id
+                FROM informes
+                WHERE sesion_id = %s
+                ORDER BY empezado DESC, id DESC
+                LIMIT 1
+            )
+            """,
+            (html, sesion),
+        )
+
+
+def progreso_informe(
+    sesion: str,
+    fraccion: float,
+    texto: str,
+) -> None:
+    """Actualiza el progreso del último informe."""
+    if not 0 <= fraccion <= 1:
+        raise ValueError("La fracción debe estar entre 0 y 1")
+
+    if not URL:
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            UPDATE informes
+            SET fraccion = %s,
+                texto_progreso = %s
+            WHERE id = (
+                SELECT id
+                FROM informes
+                WHERE sesion_id = %s
+                ORDER BY empezado DESC, id DESC
+                LIMIT 1
+            )
+            """,
+            (fraccion, texto, sesion),
+        )
+
+
+def aviso_informe(sesion: str, texto: str) -> None:
+    """Añade un aviso al último informe."""
+    if not URL:
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            UPDATE informes
+            SET avisos = avisos || %s::jsonb
+            WHERE id = (
+                SELECT id
+                FROM informes
+                WHERE sesion_id = %s
+                ORDER BY empezado DESC, id DESC
+                LIMIT 1
+            )
+            """,
+            (json.dumps([texto]), sesion),
+        )
+
+
+
+def guardar_posicionamiento(sesion: str, datos: dict) -> None:
+    """Guarda el posicionamiento del último informe."""
+    if not URL:
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            UPDATE informes
+            SET posicionamiento = %s
+            WHERE id = (
+                SELECT id
+                FROM informes
+                WHERE sesion_id = %s
+                ORDER BY empezado DESC, id DESC
+                LIMIT 1
+            )
+            """,
+            (Jsonb(datos), sesion),
+        )
+
+
+def leer_posicionamiento(sesion: str) -> dict | None:
+    """Recupera el posicionamiento del último informe."""
+    if not URL:
+        return None
+
+    informe = ultimo_informe(sesion)
+    return (informe or {}).get("posicionamiento")
+
+
+
+def registrar_llamada(
+    sesion: str | None,
+    informe_id: str | None,
+    tarea: str,
+    modelo: str,
+    tokens_entrada: int | None = None,
+    tokens_salida: int | None = None,
+    segundos: float | None = None,
+    coste_eur=None,
+    pedido: str | None = None,
+) -> None:
+    """Registra el consumo de una llamada a un modelo de IA."""
+
+    if not URL:
+        # En modo archivos, el gateway mantiene
+        # su registro actual de métricas.
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            INSERT INTO llamadas (
+                sesion_id,
+                informe_id,
+                tarea,
+                modelo,
+                pedido,
+                tokens_entrada,
+                tokens_salida,
+                segundos,
+                coste_eur
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                sesion,
+                informe_id,
+                tarea,
+                modelo,
+                pedido,
+                tokens_entrada,
+                tokens_salida,
+                segundos,
+                coste_eur,
+            ),
+        )
+
+from datetime import date
+
+
+def sumar_cupo(
+    modelo: str,
+    dia: date,
+    agotado: bool = False,
+) -> None:
+    """Registra una petición y actualiza el cupo del modelo."""
+    if not URL:
+        return
+
+    with _conexion() as con:
+        con.execute(
+            """
+            INSERT INTO cupos_modelo (modelo, dia, peticiones, agotado)
+            VALUES (%s, %s, 1, %s)
+            ON CONFLICT (modelo, dia)
+            DO UPDATE SET
+                peticiones = cupos_modelo.peticiones + 1,
+                agotado = cupos_modelo.agotado OR EXCLUDED.agotado
+            """,
+            (modelo, dia, agotado),
+        )
+
+
+def leer_cupos(dia: date) -> dict:
+    """Consulta los cupos de los modelos en una fecha."""
+    if not URL:
+        return {}
+
+    with _conexion() as con:
+        filas = con.execute(
+            """
+            SELECT modelo, peticiones, agotado
+            FROM cupos_modelo
+            WHERE dia = %s
+            """,
+            (dia,),
+        ).fetchall()
+
+    return {
+        modelo: {
+            "peticiones": peticiones,
+            "agotado": agotado,
+        }
+        for modelo, peticiones, agotado in filas
+    }
