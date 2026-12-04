@@ -3,25 +3,35 @@
 
 import json
 import os
+import threading
+import uuid
+from datetime import date
 
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 URL = os.getenv("AIDM_DB_URL", "").strip()
 _pool = None
+_pool_lock = threading.Lock()
 
 
 def _conexion():
     """Obtiene una conexión del pool PostgreSQL."""
     global _pool
 
+    if not URL:
+        raise RuntimeError("AIDM_DB_URL no está configurada")
+
+    # La inicialización debe ser única aunque lleguen varias peticiones a la vez.
     if _pool is None:
-        _pool = ConnectionPool(
-            URL,
-            min_size=1,
-            max_size=10,
-            open=True,
-        )
+        with _pool_lock:
+            if _pool is None:
+                _pool = ConnectionPool(
+                    URL,
+                    min_size=1,
+                    max_size=10,
+                    open=True,
+                )
 
     return _pool.connection()
 
@@ -66,7 +76,6 @@ def guardar_caso(sesion: str | None, datos: dict) -> None:
 
 def crear_sesion() -> str:
     """Crea una sesión nueva con un caso inicial independiente."""
-    import uuid
     from pathlib import Path
 
     plantilla = (
@@ -99,7 +108,14 @@ def crear_sesion() -> str:
 def existe_sesion(sesion: str) -> bool:
     """Comprueba si una sesión existe en PostgreSQL."""
     if not URL:
+        # En modo archivos no existe un registro de sesiones persistidas.
         return bool(sesion)
+
+    try:
+        uuid.UUID(str(sesion))
+    except (ValueError, TypeError, AttributeError):
+        # Una cookie manipulada no debe provocar un error SQL por UUID inválido.
+        return False
 
     with _conexion() as con:
         fila = con.execute(
@@ -120,6 +136,15 @@ def anadir_mensaje(sesion: str, rol: str, texto: str) -> None:
         return
 
     with _conexion() as con:
+        # Bloquea la fila de la sesión durante el cálculo del siguiente orden.
+        # Evita que dos peticiones simultáneas asignen el mismo orden.
+        fila = con.execute(
+            "SELECT id FROM sesiones WHERE id = %s FOR UPDATE",
+            (sesion,),
+        ).fetchone()
+        if fila is None:
+            raise ValueError(f"La sesión {sesion!r} no existe")
+
         con.execute(
             """
             INSERT INTO mensajes (sesion_id, orden, rol, texto)
@@ -423,8 +448,6 @@ def registrar_llamada(
                 coste_eur,
             ),
         )
-
-from datetime import date
 
 
 def sumar_cupo(

@@ -487,8 +487,7 @@ def _apuntar_repreguntado(campo: str | None) -> None:
         problem_case.pop(CAMPOS_REPREGUNTADOS)
     else:
         return
-    with open(utils.PROBLEM_CASE_PATH, "w", encoding="utf-8") as f:  # utils.: los tests cambian la ruta
-        json.dump(problem_case, f, ensure_ascii=False, indent=2)
+    utils.save_problem_case(problem_case)
 
 
 
@@ -501,8 +500,7 @@ def _guardar_campo_preguntado(campo: str | None) -> None:
         problem_case[CAMPO_PREGUNTADO] = campo
     else:
         problem_case.pop(CAMPO_PREGUNTADO, None)
-    with open(utils.PROBLEM_CASE_PATH, "w", encoding="utf-8") as f:  # utils.: los tests cambian la ruta
-        json.dump(problem_case, f, ensure_ascii=False, indent=2)
+    utils.save_problem_case(problem_case)
 
 
 def _build_assistant_reply(

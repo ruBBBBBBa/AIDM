@@ -85,8 +85,19 @@ FALLBACK_MAX_TOKENS = 6000
 '''
 
 def load_problem_case() -> dict[str, Any]:
-    with open(PROBLEM_CASE_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+    """Lee el caso de la sesión activa o el JSON local si no hay base de datos."""
+    import almacen
+    import sesion
+
+    return almacen.leer_caso(sesion.actual())
+
+
+def save_problem_case(datos: dict[str, Any]) -> None:
+    """Guarda el caso de la sesión activa o el JSON local si no hay base de datos."""
+    import almacen
+    import sesion
+
+    almacen.guardar_caso(sesion.actual(), datos)
 
 '''
 ~cambiado, ahora el gateway se encarga de todo esto~
@@ -674,10 +685,8 @@ def _apply_field_update(problem_case: dict, upd: FieldUpdate) -> None:
 
 
 def update_problem_scope_tool(request: ProblemScopeUpdateRequest) -> dict:
-    with open(PROBLEM_CASE_PATH, "r", encoding="utf-8") as f:
-        problem_case = json.load(f)
+    problem_case = load_problem_case()
 
-    #DONE: cambiar la funcion y las listas por una base de datos???
     updated_fields: list[str] = []
     rejected: list[dict[str, str]] = []
 
@@ -696,8 +705,7 @@ def update_problem_scope_tool(request: ProblemScopeUpdateRequest) -> dict:
             raise ValueError(f"Estado no válido: {request.update_status}")
         problem_case["status"] = request.update_status
 
-    with open(PROBLEM_CASE_PATH, "w", encoding="utf-8") as f:
-        json.dump(problem_case, f, ensure_ascii=False, indent=2)
+    save_problem_case(problem_case)
 
     return {
         "message": "Problem scope actualizado" + (f" ({len(rejected)} cambio(s) descartado(s))" if rejected else ""),

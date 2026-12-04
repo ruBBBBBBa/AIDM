@@ -546,6 +546,5 @@ def elegir_plataforma(problem_case: dict) -> dict:
         caso[utils.PLATAFORMA_OBJETIVO]["existentes"] = [
             {"nube": x["nombre"], "servicios": x["servicios"], "decision": x["decision"],
              "coste_migracion_eur": x["coste_migracion_eur"]} for x in resultado["existentes"]]
-    with open(utils.PROBLEM_CASE_PATH, "w", encoding="utf-8") as f:  # utils.: los tests cambian la ruta
-        json.dump(caso, f, ensure_ascii=False, indent=2)
+    utils.save_problem_case(caso)
     return caso

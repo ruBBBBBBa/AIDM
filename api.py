@@ -28,9 +28,12 @@ from datetime import timezone
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
+
+import almacen
+import sesion
 
 # Igual que en interface.py: con la salida a un archivo en Windows, un print raro no debe tumbar el turno.
 for _flujo in (sys.stdout, sys.stderr):
@@ -45,6 +48,27 @@ DATA = Path("data_structures")
 REPORT_PATH = INFORME_GENERADO  # fallo 116: el informe de la ejecución, no la plantilla
 
 app = FastAPI(title="AIDM Discovery Agent")
+COOKIE_SESION = "aidm_sesion"
+
+
+def obtener_sesion(request: Request) -> str | None:
+    """Recupera una sesión válida desde la cookie del navegador."""
+    identificador = request.cookies.get(COOKIE_SESION)
+
+    if not identificador:
+        return None
+
+    try:
+        import uuid
+        identificador = str(uuid.UUID(identificador))
+    except (ValueError, AttributeError):
+        return None
+
+    if not almacen.existe_sesion(identificador):
+        return None
+
+    return identificador
+
 from fastapi.staticfiles import StaticFiles
 app.mount("/assets", StaticFiles(directory="assets"), name="assets")
 lock = threading.Lock()  # problem_case.json es un único archivo: una ejecución a la vez
