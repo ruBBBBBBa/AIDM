@@ -709,9 +709,10 @@ def _num_reintentos(kwargs=None, exception=None, **resto):
     acompletion). Un error de plan no se reintenta: se salta el modelo y LiteLLM pasa a la siguiente reserva."""
     if fuera_del_plan(exception):
         _saltar((kwargs or {}).get("model"), exception)
-        return 0, kwargs
+        return 0, {**(kwargs or {}), "num_retries": 0}
     if sin_reintentar((kwargs or {}).get("model"), exception):  # fallo 100: Gemini con 503 o 429 por minuto
-        return 0, kwargs
+        # LiteLLM pone en el error «Retried: N times» con el num_retries de estos kwargs aunque no reintente (etiqueta falsa)
+        return 0, {**(kwargs or {}), "num_retries": 0}
     return _num_reintentos.original(kwargs=kwargs, exception=exception, **resto)
 
 

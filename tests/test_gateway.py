@@ -649,6 +649,11 @@ assert gateway._num_reintentos(kwargs={"model": "mistral/ministral-14b-2512"},
 assert gateway._num_reintentos(kwargs={"model": "gemini/gemini-3.6-flash"},
                                exception=Exception("503 UNAVAILABLE: high demand"))[0] == 0
 assert gateway.motivo_sin_reintento("groq/openai/gpt-oss-20b", Exception("429 Too Many Requests")) == ""
+# Fallo 100 (parte 3): los kwargs que devuelve llevan num_retries 0, para que LiteLLM no ponga «Retried: 2 times»
+for error in ("503 UNAVAILABLE: high demand", "429 Too Many Requests"):
+    modelo = "gemini/gemini-3.6-flash" if error.startswith("503") else "mistral/ministral-14b-2512"
+    n, devueltos = gateway._num_reintentos(kwargs={"model": modelo, "num_retries": 2}, exception=Exception(error))
+    assert n == 0 and devueltos["num_retries"] == 0 and devueltos["model"] == modelo, (error, devueltos)
 print("OK 16: Mistral con 429 y Gemini con 503 pasan a la reserva sin reintentar; los demás errores siguen reintentándose")
 
 # 17) Fallo 137: con reservas, cada llamada deja UNA línea (litellm 1.112 la registraba dos veces y el consumo y el cupo
