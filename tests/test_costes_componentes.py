@@ -148,4 +148,12 @@ entero = "이것은 한국어로 쓴 설명입니다. 이것은 한국어로 쓴
 assert ComponenteCoste(**{**componente("X", "infraestructura", 1, "mensual"), "referencia": entero}).referencia == entero
 print("OK 9: los caracteres sueltos de otro alfabeto se quitan del componente, la unidad y la referencia; un texto entero en ese alfabeto se respeta")
 
+# 10) Fallo 12: los supuestos los escribe el LLM y salen escapados, como el resto de sus textos
+con_etiquetas = informe([componente("Synapse", "infraestructura", 100, "mensual")])
+con_etiquetas.supuestos = ["<script>alert(1)</script> y <b>negrita</b> & más"]
+html = _format_cost_report(con_etiquetas)
+assert "<script>" not in html and "<b>negrita</b>" not in html, "el HTML del LLM no debe entrar tal cual"
+assert "&lt;script&gt;alert(1)&lt;/script&gt; y &lt;b&gt;negrita&lt;/b&gt; &amp; más" in html
+print("OK 10: los supuestos del LLM salen escapados en el HTML de costes")
+
 print("\nTodo bien: el fallo 32 está arreglado (en la parte que se puede comprobar sin el LLM real).")

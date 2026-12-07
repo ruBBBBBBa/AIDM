@@ -1669,7 +1669,7 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
             f'background:var(--tag-bg);border-left:3px solid var(--accent);'
             f'border-radius:0 6px 6px 0;margin-bottom:0.5rem;">'
             f'<span style="color:var(--accent);font-weight:700;flex-shrink:0;">&#x2139;</span>'
-            f'<span style="font-size:0.85rem;color:var(--text);">{s}</span>'
+            f'<span style="font-size:0.85rem;color:var(--text);">{escape(s)}</span>'  # fallo 12: texto del LLM, escapado
             f'</div>'
         )
 
