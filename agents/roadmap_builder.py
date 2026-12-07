@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 import gateway
 import progreso
 from agents import inventario
-from utils import (INFORME_GENERADO, PLATAFORMA_OBJETIVO, _make_agent, _normalize_text, con_nota_de_servicios, contexto_cliente, es_valor_de_relleno, html_del_informe,
+from utils import (IDIOMA_DEL_CLIENTE, INFORME_GENERADO, PLATAFORMA_OBJETIVO, _make_agent, _normalize_text, con_nota_de_servicios, contexto_cliente, es_valor_de_relleno, html_del_informe,
                    load_agents_config, load_problem_case, parse_html, md_to_html, sin_importes, sin_emojis)
 
 load_dotenv(".env")
@@ -446,7 +446,8 @@ def roadmap_builder(combined_response: dict, problem_case: dict | None = None,
                 + (f"{inventario.para_agentes(filas)}\n{SOLO_INVENTARIO}\n\n" if filas else "")
                 + (f"PROPUESTA DE ARQUITECTURA (la referencia común de las {len(aplican)} fases):\n"
                    f"{sin_emojis(arquitectura)}\n\n" if arquitectura else "")
-                + f"{contexto_cliente(problem_case)}\n{PLATAFORMA}{_referencia(len(aplican))}")  # fallo 131
+                + f"{contexto_cliente(problem_case)}\n{PLATAFORMA}{IDIOMA_DEL_CLIENTE}\n\n"  # fallo 19
+                + f"{_referencia(len(aplican))}")  # fallo 131
     # Fallo 88: lo que cada fase leía del resumen, ahora de su sección de la propuesta
     extra = {n: f"\n{titulo} (la sección de la propuesta que desarrolla tu fase):\n{sin_emojis(propuesta[campo])}\n\n"
              for n, (campo, titulo) in SECCION_DE_CADA_FASE.items() if filas and propuesta.get(campo)}

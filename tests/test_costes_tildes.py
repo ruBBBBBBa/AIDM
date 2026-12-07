@@ -73,4 +73,50 @@ for prompt in (costes, perfiles):
     assert "Escribe en español" not in prompt and "Escribe los textos en español" not in prompt
 print("OK 2: costes y perfiles escriben en el idioma del cliente, con su ortografía; los euros siguen fijos")
 
+# 3) Fallo 19: estructura, propuesta (4 agentes), roadmap (7 fases) y agents.yaml llevan la misma frase que costes
+import shutil
+import tempfile
+
+import agents.proposal_crew as proposal_crew
+import agents.roadmap_builder as rb
+import agents.structure_proposal_agent_logic as estructura
+from utils import IDIOMA_DEL_CLIENTE, load_agents_config
+
+FRASE = "Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes)."
+assert IDIOMA_DEL_CLIENTE == FRASE
+for clave in ("BIG_MODEL", "REASONING_MODEL", "REASONING_RIGOROUS_MODEL", "SMALL_REASONING_MODEL"):
+    os.environ.setdefault(clave, "groq/openai/gpt-oss-20b")
+descripciones: list[str] = []
+
+def kickoff_texto(self, *args, **kwargs):
+    for task in self.tasks:
+        descripciones.append(task.description)
+        task.output = SimpleNamespace(pydantic=None, raw="texto")
+        if self.task_callback is not None:
+            self.task_callback(task.output)
+    return SimpleNamespace(raw="texto")
+
+Crew.kickoff = kickoff_texto
+estructura.build_structure_proposal({}, [])
+assert len(descripciones) == 1 and FRASE in descripciones[0], "la estructura no lleva la frase del idioma"
+descripciones.clear()
+proposal_crew.run_proposal_crew("ESTRUCTURA SIMULADA", {}, [], model_name="groq/openai/gpt-oss-20b")
+assert len(descripciones) == 4 and all(FRASE in d for d in descripciones), "las 4 secciones de la propuesta llevan la frase"
+descripciones.clear()
+rb.REPORT_PATH = Path(tempfile.mkdtemp()) / "informe.html"  # el roadmap se inyecta en una copia, no en tu informe
+shutil.copy("data_structures/solution_builder_report.html", rb.REPORT_PATH)
+rb.HILOS = 1
+rb.roadmap_builder({"architecture": "ARQUITECTURA SIMULADA"}, problem_case={})
+assert len(descripciones) == 8, "el resumen de la propuesta (sin inventario) y las 7 fases"
+descripciones = descripciones[1:]
+assert all(FRASE in d for d in descripciones), "las 7 fases del roadmap llevan la frase"
+config = load_agents_config()
+for agente in ("structure_proposal_agent", "architect_agent", "data_governance_agent", "data_ai_strategist",
+               "bi_visualization_specialist", "data_sources_agent", "storage_agent", "ingestion_agent",
+               "etl_processing_agent", "modeling_serving_agent", "ml_mlops_agent", "bi_visualization_agent"):
+    assert FRASE in config[agente]["backstory"], f"{agente} no lleva la frase en agents.yaml"
+for prompt in descripciones:
+    assert "Escribe en español" not in prompt, "el idioma lo marca el cliente"
+print("OK 3: estructura, propuesta, roadmap y los 12 agentes de agents.yaml llevan la frase del idioma del cliente")
+
 print("\nTodo bien: el C9 está arreglado (en la parte que se puede comprobar sin el LLM real).")
