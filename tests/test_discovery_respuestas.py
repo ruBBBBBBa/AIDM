@@ -106,4 +106,21 @@ for campo in ("tiene_equipo_datos", "tamano_equipo_tecnico", "tipo_de_servicio")
     assert campo not in pendientes, f"{campo} no debe quedar pendiente"
 print("OK 4: la respuesta negativa, las 2 personas con SQL y el tipo de servicio se guardan en su campo")
 
+# 5) Fallo 8: si el LLM no da respuesta, el chat no enseña nombres internos de campo; con cambios dice que se guardó
+#    y pregunta por el primer pendiente, y sin cambios (el modelo falló) no dice que se guardó nada
+antes = {"status": "pending fields",
+         "tipo_de_servicio": {"description": "¿Qué servicio quieres?", "value": ""},
+         "sector": {"description": "¿En qué sector trabaja?", "value": ""},
+         "volumen_de_datos": {"description": "¿Cuántos datos manejáis?", "value": ""}}
+despues = {**antes, "tipo_de_servicio": {"description": "¿Qué servicio quieres?", "value": "Implantación"},
+           "sector": {"description": "¿En qué sector trabaja?", "value": "Energía"}}
+con_cambios = discovery._build_assistant_reply(antes, despues, "")
+assert con_cambios == "Gracias, lo he guardado. Para avanzar, necesito este dato: ¿Cuántos datos manejáis?", con_cambios
+assert "tipo_de_servicio" not in con_cambios and "sector" not in con_cambios
+sin_cambios = discovery._build_assistant_reply(antes, antes, "")
+assert sin_cambios == "No he podido procesar tu mensaje. ¿Puedes repetirlo, por favor?", sin_cambios
+assert "guardado" not in sin_cambios and "_" not in sin_cambios
+assert discovery._build_assistant_reply(antes, despues, "  Cuéntame más.  ") == "Cuéntame más.", "con respuesta del LLM, esa"
+print("OK 5: sin respuesta del LLM, el chat no nombra campos internos; solo dice que guardó algo si guardó algo")
+
 print("\nTodo bien: el fallo 33 está arreglado (en la parte que se puede comprobar sin el LLM real).")

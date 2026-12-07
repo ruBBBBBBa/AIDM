@@ -540,17 +540,13 @@ def _build_assistant_reply(
             )
         return "El contexto ya estaba completo. Si quieres, pasamos al diseño de solución."
 
-    if changed_fields:
-        updated_list = ", ".join(changed_fields[:4])
-        return (
-            f"He actualizado la información en: {updated_list}. "
-            "Para terminar el alcance, necesito que me confirmes algunos datos pendientes."
-        )
+    # Fallo 8: sin los nombres internos de los campos. Si no se guardó nada es que el modelo falló, y no se dice que se guardó
+    if not changed_fields:
+        return "No he podido procesar tu mensaje. ¿Puedes repetirlo, por favor?"
 
-    first_pending = pending[0]
-    field_meta = problem_case_after.get(first_pending, {})
-    next_question = field_meta.get("description") or f"¿Puedes aportar más detalle sobre {first_pending}?"
-    return f"Gracias, ya tengo ese contexto. Para avanzar, necesito este dato: {next_question}"
+    first_pending, _, descripcion = pending[0].partition(": ")  # «campo: descripción»
+    next_question = descripcion or (problem_case_after.get(first_pending) or {}).get("description") or "algún dato más del caso"
+    return f"Gracias, lo he guardado. Para avanzar, necesito este dato: {next_question}"
 
 
 def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]] | None) -> dict[str, Any]:
