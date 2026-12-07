@@ -49,7 +49,7 @@ def informe_con(funciones) -> str:
 
 # 1) Las funciones sin tarifa llevan horas; un modelo que mande solo el nombre sigue valiendo
 esquema = EquipoEstimado.model_json_schema()["$defs"]["FuncionSinTarifa"]["properties"]
-assert set(esquema) == {"funcion", "horas_mes", "horas_mes_implantacion"}
+assert set(esquema) == {"funcion", "horas_mes", "horas_mes_implantacion", "nivel"}  # fallo 141: el nivel es opcional
 viejo = EquipoEstimado(perfiles=[], meses_min=4, meses_max=4, funciones_sin_tarifa=["Soporte funcional del ERP"])
 assert viejo.funciones_sin_tarifa[0].funcion == "Soporte funcional del ERP" and viejo.funciones_sin_tarifa[0].horas_mes == 0
 assert min(tarifas.values()) == 20, "la tarifa más baja de la tabla es la de Data Analyst/BI Junior"
@@ -109,5 +109,24 @@ assert "no pongas ahí formación, licencias ni servicios, que se valoran aparte
 desc = EquipoEstimado.model_json_schema()["properties"]["funciones_sin_tarifa"]["description"]
 assert "No van aquí la formación, las licencias ni los servicios" in desc
 print("OK 6: el aviso habla de horas, y la formación, las licencias y los servicios quedan fuera de las funciones sin tarifa")
+
+# 7) Fallo 141: lo que hace un proveedor o fabricante («(tercero)») va aparte, «por presupuestar con el proveedor»: sin
+#    tarifa de Inetum, sin mínimo en el encaje y sin dejarlo como provisional. Lo del cliente sigue aparte, y lo demás, sin tarifa
+equipo = EquipoEstimado(perfiles=PERFILES, meses_min=4, meses_max=6, funciones_sin_tarifa=[
+    {"funcion": "Soporte del fabricante del WMS (tercero)", "horas_mes": 32},
+    {"funcion": "Soporte de redes (equipo del cliente)", "horas_mes": 20}])
+calculado = _calcular_equipo(equipo, tarifas)
+assert calculado["de_terceros"] == ["Soporte del fabricante del WMS (tercero) (32 h/mes)"], calculado["de_terceros"]
+assert calculado["del_cliente"] == ["Soporte de redes (equipo del cliente) (20 h/mes)"]
+assert calculado["no_sumados"] == [] and calculado["horas_sin_tarifa"] == 0 and calculado["falta_max"] == 0
+assert ("Horas de terceros, por presupuestar con el proveedor (no son tarifa de Inetum ni del cliente): Soporte del "
+        "fabricante del WMS (tercero) (32 h/mes).") in calculado["texto"], calculado["texto"]
+html = _format_cost_report(INFORME, equipo=calculado)
+assert ">Medio<" in html and "provisional" not in html and "Ojo: el total no incluye las horas" not in html
+assert ec.es_de_terceros("Soporte del proveedor del WMS") and ec.es_de_terceros("Vendor support")
+assert not ec.es_de_terceros("Experto funcional en Mecalux Easy WMS") and not ec.es_de_terceros("Soporte funcional del ERP")
+assert ec.es_del_cliente("Soporte de redes (equipo del cliente)") and not ec.es_de_terceros("Soporte de redes (equipo del cliente)")
+assert "«(tercero)»" in EquipoEstimado.model_json_schema()["$defs"]["FuncionSinTarifa"]["properties"]["funcion"]["description"]
+print("OK 7: las horas de un proveedor van aparte, sin tarifa de Inetum, sin mínimo y sin «provisional»")
 
 print("\nTodo bien: el fallo 42 (C16 y C17) está arreglado (en la parte que se puede comprobar sin el LLM real).")

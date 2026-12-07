@@ -104,13 +104,13 @@ def falla():
 
 comparar.PROVEEDORES = {"groq": lambda: {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}, "mistral": lambda: None,
                         "gemini": falla, "sambanova": lambda: {"gpt-oss-120b", "gemma-4-31B-it"},
-                        "cloudflare": lambda: {"@cf/openai/gpt-oss-120b"}, "nvidia_nim": lambda: set()}
+                        "cloudflare": lambda: {"@cf/openai/gpt-oss-120b", "@cf/mistralai/mistral-small-3.1-24b-instruct", "@cf/meta/llama-4-scout-17b-16e-instruct"}, "nvidia_nim": lambda: set()}
 log = io.StringIO()
 with contextlib.redirect_stdout(log):
     faltan = comparar.comprobar()
 texto = log.getvalue()
-assert "OK                     groq/openai/gpt-oss-20b  (extraccion, decision)" in texto, texto
-assert "sin clave en el .env   mistral/ministral-14b-2512" in texto
+assert "OK                     groq/openai/gpt-oss-20b  (decision)" in texto, texto
+assert "sin clave en el .env   mistral/ministral-8b-latest" in texto
 assert "no se pudo consultar (<urlopen error sin red>) gemini/gemini-3.6-flash" in texto
 assert "NO ESTÁ con tu clave   cloudflare/@cf/qwen/qwen2.5-coder-32b-instruct  (codigo)" in texto
 assert faltan == 1, faltan

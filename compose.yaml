@@ -1,0 +1,53 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      AIDM_DECISION_URL: http://decision:8090
+      AIDM_DB_URL: postgresql://aidm:${POSTGRES_PASSWORD}@db:5432/aidm
+      AIDM_INFORMES_A_LA_VEZ: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+      decision:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8000), 3)"]  # sin llamar a la web: no ensucia el log
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: aidm
+      POSTGRES_USER: aidm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - aidm-datos:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aidm -d aidm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  decision:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["-m", "/models/model-Q8_0.gguf", "--host", "0.0.0.0", "--port", "8090",
+              "-c", "2048", "-b", "2048", "-ub", "2048", "-t", "4"]
+    ports:
+      - "8090:8090"
+    volumes:
+      - ${AIDM_MODELO_DIR}:/models:ro
+    healthcheck:  # la imagen comprueba el puerto 8080 por defecto; aquí escucha en el 8090
+      test: ["CMD", "curl", "-f", "http://localhost:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  aidm-datos:

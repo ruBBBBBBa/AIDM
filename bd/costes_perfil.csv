@@ -1,15 +1,15 @@
-Perfil, Junior (€/h), Middle (€/h), Senior (€/h), Nota
-Data Engineer, 22, 30, 45
-Data Analyst/BI, 20, 28, 40
-Data Scientist, 24, 35, 55
-AI Engineer, 26, 38, 60
-Data Architect, 32, 50, 75
-MLOps/AIOps Engineer, 26, 40, 65
-Data Governance Specialist, 24, 35, 55
-Data Quality Analyst, 22, 30, 45
-Gen-AI Specialist, 28, 40, 65
-Data Product Manager, 26, 38, 60
-Platform Engineer, 24, 34, 55
-Data Security Specialist, 26, 38, 60
-Gen-AI Architect, 32, 50, 75
-Project Manager, 52, 52, 52, "Tarifa orientativa indicada por el jefe (21 nov 2026), no de la tabla oficial de la empresa"
+Perfil, Junior (€/h), Middle (€/h), Senior (€/h), Nota, Cubre
+Data Engineer, 22, 30, 45,, integración|integration|ingesta|ingestion|pipeline|etl|elt|conector|api|sensor|iot|streaming|migración de datos
+Data Analyst/BI, 20, 28, 40,, dashboard|cuadro de mando|informe|visualización|bi|kpi
+Data Scientist, 24, 35, 55,, predictiv|predicción|estadística|machine learning|forecasting|optimización
+AI Engineer, 26, 38, 60,, despliegue de modelos|inferencia|visión artificial
+Data Architect, 32, 50, 75,, arquitectura de datos|modelado de datos|diseño de la solución|arquitecto de datos|data architecture
+MLOps/AIOps Engineer, 26, 40, 65,, mlops|aiops|monitorización de modelos|ciclo de vida del modelo
+Data Governance Specialist, 24, 35, 55,, cumplimiento|compliance|gdpr|gdp|rgpd|gobierno|governance|normativa|catálogo|linaje|privacidad|privacy
+Data Quality Analyst, 22, 30, 45,, calidad del dato|validación de datos|limpieza de datos|data quality
+Gen-AI Specialist, 28, 40, 65,, llm|prompt|rag|generativa|generative
+Data Product Manager, 26, 38, 60,, producto de datos|roadmap de producto|backlog de producto
+Platform Engineer, 24, 34, 55,, infraestructura|devops|ci/cd|kubernetes|terraform|cloud engineer|ingeniero cloud|arquitecto cloud|redes|conectividad|finops
+Data Security Specialist, 26, 38, 60,, seguridad|security|accesos|cifrado|iam
+Gen-AI Architect, 32, 50, 75,, arquitectura generativa|arquitectura de agentes
+Project Manager, 52, 52, 52, "Tarifa orientativa indicada por el jefe (21 nov 2026), no de la tabla oficial de la empresa",
