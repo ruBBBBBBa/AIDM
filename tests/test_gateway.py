@@ -687,3 +687,68 @@ finally:
 print("OK 18: log_contenido no escribe nada sin AIDM_LOG_CONTENIDO y escribe el texto con =1")
 
 print("\nTodo bien: el gateway de modelos funciona (en la parte que se puede comprobar sin el LLM real).")
+
+# 19) Fallo 148: cuando un modelo falla y pasa a su reserva, el log dice el tipo y el código del error, no el texto del
+#     proveedor (que puede repetir lo que dice el cliente); un error que no es de LiteLLM pasa entero; con
+#     AIDM_LOG_CONTENIDO=1 no se toca nada; y el cupo diario del fallo 92 se sigue detectando con el filtro puesto
+import litellm
+import traceback
+
+
+class Captura(logging.Handler):
+    """Lo que escribiría el log: el mensaje y, si lo hay, su traceback (el filtro del logger actúa antes que esto)."""
+    def __init__(self):
+        super().__init__()
+        self.textos = []
+
+    def emit(self, record):
+        self.textos.append(self.format(record))
+
+
+TEXTO_DEL_PROVEEDOR = "Se ha rechazado: Aguas de Prueba, 15 TB de histórico"
+captura = Captura()
+litellm_log = logging.getLogger("LiteLLM")
+litellm_log.addHandler(captura)
+previa = os.environ.pop("AIDM_LOG_CONTENIDO", None)
+
+
+def paso_a_reserva() -> str:
+    """Groq falla con un 503 simulado: LiteLLM lo anota y prueba la reserva (que falla igual: es lo que hay)."""
+    captura.textos.clear()
+    error = litellm.ServiceUnavailableError(message=TEXTO_DEL_PROVEEDOR, model="openai/gpt-oss-20b", llm_provider="groq")
+    try:
+        gateway.completar("groq/openai/gpt-oss-20b", [{"role": "user", "content": "hola"}], mock_response=error,
+                          num_retries=0, fallbacks=[{"model": "groq/openai/gpt-oss-120b"}])
+    except Exception:
+        pass
+    return "\n".join(captura.textos)
+
+
+try:
+    salida = paso_a_reserva()
+    assert "Fallback attempt failed for model groq/openai/gpt-oss-20b: ServiceUnavailableError 503" in salida, salida
+    assert TEXTO_DEL_PROVEEDOR not in salida and "Traceback" not in salida, salida
+    os.environ["AIDM_LOG_CONTENIDO"] = "1"
+    salida = paso_a_reserva()
+    assert TEXTO_DEL_PROVEEDOR in salida and "Traceback" in salida, "con la variable no se recorta nada"
+    os.environ.pop("AIDM_LOG_CONTENIDO")
+    # Un error nuestro dentro de la llamada (no de LiteLLM) sale entero, con su traceback
+    captura.textos.clear()
+    try:
+        raise ValueError("fallo propio en el turno")
+    except ValueError as nuestro:
+        litellm_log.error("Fallback attempt failed for model %s: %s", "groq/openai/gpt-oss-20b", nuestro,
+                          exc_info=(type(nuestro), nuestro, nuestro.__traceback__))
+    assert "fallo propio en el turno" in captura.textos[0] and "Traceback" in captura.textos[0], captura.textos
+    # La línea de la llamada que falla del todo (_registrar) también lleva solo el motivo
+    assert gateway.motivo_de_error(litellm.RateLimitError(message=TEXTO_DEL_PROVEEDOR, model="m", llm_provider="groq")) \
+        == "RateLimitError 429"
+    assert TEXTO_DEL_PROVEEDOR not in gateway.motivo_de_error(Exception(TEXTO_DEL_PROVEEDOR))
+finally:
+    litellm_log.removeHandler(captura)
+    os.environ.pop("AIDM_LOG_CONTENIDO", None)
+    if previa is not None:
+        os.environ["AIDM_LOG_CONTENIDO"] = previa
+# El cupo diario del 92 sigue funcionando con el filtro (el caso 11 ya lo recorre; aquí, con el error de LiteLLM)
+assert any(isinstance(f, gateway._FiltroDeLiteLLM) for f in litellm_log.filters)
+print("OK 19: el paso a reserva dice tipo y código sin el texto del proveedor; con AIDM_LOG_CONTENIDO=1 sale entero y un error propio no se recorta")
