@@ -132,4 +132,43 @@ assert rb.etiquetas_del_flujo([{"servicio": "Amazon CloudWatch", "capa": "monito
                                 "alternativa": ""}], EN_AWS)["roadmap-ml"] == "CloudWatch"
 print("OK 5: las fases se llaman «Modelado / Análisis» y «Ops» en el flujo, las tarjetas y los logs")
 
+# 6) Fallo 14: una fase sin texto dice en el informe que no se pudo generar (no «No se ha generado contenido») y la barra
+#    lo avisa; si no hay texto en ninguna, el aviso de la primera es el de toda la sección y el informe se entrega igual
+rb.HILOS = 1  # las fases en orden, para saber cuál es cuál
+avances: list[str] = []
+rb.progreso.avanzar = lambda hecho: avances.append(hecho)
+llamadas: list[int] = []
+
+def kickoff_con_vacias(vacias):
+    def kickoff(self, *args, **kwargs):
+        if self.task_callback is None:  # la crew del resumen
+            return SimpleNamespace(raw="RESUMEN")
+        for task in self.tasks:
+            llamadas.append(1)
+            self.task_callback(SimpleNamespace(raw="" if len(llamadas) - 1 in vacias else "texto"))
+        return SimpleNamespace(raw="")
+    return kickoff
+
+shutil.copy("data_structures/solution_builder_report.html", copia)
+Crew.kickoff = kickoff_con_vacias({2})  # Almacenamiento no devuelve nada
+rb.roadmap_builder("PROPUESTA", problem_case=CASO_AWS)
+sopa = BeautifulSoup(copia.read_text(encoding="utf-8"), "html.parser")
+assert "no se ha podido generar la fase «Almacenamiento» del roadmap" in sopa.find(id="roadmap-storage").get_text()
+assert "No se ha generado contenido" not in sopa.find(id="roadmap-storage").get_text()
+assert sopa.find(id="roadmap-etl").get_text(strip=True) == "texto", "las demás fases siguen con su texto"
+assert "Roadmap: Almacenamiento (sin texto)" in avances and not any("Ingesta (sin texto)" in a for a in avances), avances
+
+shutil.copy("data_structures/solution_builder_report.html", copia)
+llamadas.clear()
+avances.clear()
+Crew.kickoff = kickoff_con_vacias(set(range(7)))  # ninguna fase devuelve nada
+devuelto = rb.roadmap_builder("PROPUESTA", problem_case=CASO_AWS)
+assert isinstance(devuelto, str), "el informe se entrega igual"
+sopa = BeautifulSoup(copia.read_text(encoding="utf-8"), "html.parser")
+primera = sopa.find(id="roadmap-sources").get_text()
+assert "no se ha podido generar el roadmap" in primera and "Ninguna de las fases devolvió texto" in primera, primera
+assert "la fase «Ingesta» del roadmap" in sopa.find(id="roadmap-ingestion").get_text()
+assert sum("(sin texto)" in a for a in avances) == 7, avances
+print("OK 6: una fase sin texto lo dice en el informe y en la barra; sin texto en ninguna, el aviso es de la sección entera")
+
 print("\nTodo bien: el fallo 6 está arreglado (en la parte que se puede comprobar sin el LLM real).")

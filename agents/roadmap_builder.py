@@ -317,6 +317,17 @@ def _quitar_fases(soup, no_aplican: dict[str, str], ya_implantadas: dict[str, st
         flujo.insert_after(linea)
 
 
+def _aviso_sin_fase(titulo: str | None = None) -> str:
+    """Fallo 14: lo que sale en una fase del roadmap que no se pudo generar, con el patrón de _aviso_sin_costes. Sin
+    título es el aviso de la sección entera: ninguna fase devolvió texto."""
+    que = f"la fase «{titulo}» del roadmap" if titulo else "el roadmap"
+    ninguna = "" if titulo else "Ninguna de las fases devolvió texto. "
+    return ('<div style="background:var(--surface-alt);border:1px solid var(--border);border-radius:12px;padding:1.5rem;">'
+            f'<p style="color:#b45309;font-size:0.95rem;font-weight:600;margin:0 0 0.5rem;">Ojo: no se ha podido '
+            f'generar {que}.</p><p style="font-size:0.875rem;color:var(--text);margin:0;">{ninguna}El resto del informe '
+            'sí está completo. Vuelve a generar el informe o prueba con otro modelo.</p></div>')
+
+
 def inject_roadmap_into_html(
     data_sources_output: str,
     ingestion_output: str,
@@ -337,8 +348,13 @@ def inject_roadmap_into_html(
     html = html_del_informe(REPORT_PATH)  # fallo 116: el informe en curso; si aún no hay, la plantilla
     soup = parse_html(html)
     no_aplican, ya_implantadas = no_aplican or {}, ya_implantadas or {}
+    # Fallo 14: una fase sin texto lo dice en el informe; si no hay texto en ninguna, el aviso de la primera es el de toda
+    # la sección y el informe se entrega igual
+    aplicables = [d for d in _ROADMAP_IDS if d not in no_aplican and d not in ya_implantadas]
+    texto_de = dict(zip(_ROADMAP_IDS, phase_outputs))
+    todas_vacias = bool(aplicables) and not any(texto_de[d].strip() for d in aplicables)
 
-    for div_id, raw_text in zip(_ROADMAP_IDS, phase_outputs):
+    for n, (div_id, raw_text) in enumerate(zip(_ROADMAP_IDS, phase_outputs)):
         if div_id in no_aplican or div_id in ya_implantadas:
             continue
         target = soup.find("div", id=div_id)
@@ -346,7 +362,11 @@ def inject_roadmap_into_html(
             print(f"[roadmap_builder] WARN: div id='{div_id}' no encontrado en el HTML")
             continue
         target.clear()
-        fragment = parse_html(md_to_html(raw_text))
+        if raw_text.strip():
+            html_fase = md_to_html(raw_text)
+        else:
+            html_fase = _aviso_sin_fase(None if todas_vacias and div_id == aplicables[0] else TITULOS[n])
+        fragment = parse_html(html_fase)
         body = fragment.find("body") or fragment
         for child in list(body.children):
             target.append(child.__copy__())
@@ -644,6 +664,10 @@ def roadmap_builder(combined_response: dict, problem_case: dict | None = None,
             return
         if not salidas[n]:  # sin callback, la salida de la tarea
             salidas[n] = getattr(getattr(tarea, "output", None), "raw", "") or ""
+        if not salidas[n].strip():  # fallo 14: sin texto; el informe lo dice en su sección y la barra lo avisa
+            print(f"[roadmap_builder] La fase «{TITULOS[n]}» no ha devuelto texto; su sección sale con un aviso")
+            progreso.avanzar(f"Roadmap: {TITULOS[n]} (sin texto)")
+            return
         print(f"[roadmap_builder] {TITULOS[n]}: {len(salidas[n])} caracteres · {time.monotonic() - inicio:.0f} s")
         progreso.avanzar(f"Roadmap: {TITULOS[n]}")  # fallo 94: desde el hilo solo se anota; lo pinta la sesión
 
