@@ -660,4 +660,25 @@ lineas = [l for l in log.getvalue().splitlines() if l.startswith("[gateway] arqu
 assert len(lineas) == 1 and "→ reserva" not in lineas[0], log.getvalue()
 print("OK 17: una llamada con reservas deja una sola línea en el log, sin reserva inventada")
 
+# 18) Fallo 13: lo que dice el cliente solo va al log con AIDM_LOG_CONTENIDO=1 (apagada por defecto)
+SECRETO = "El cliente dice: Aguas de Prueba, 15 TB"
+previa = os.environ.pop("AIDM_LOG_CONTENIDO", None)
+try:
+    for valor, debe_salir in [(None, False), ("", False), ("0", False), ("1", True), ("true", True)]:
+        if valor is None:
+            os.environ.pop("AIDM_LOG_CONTENIDO", None)
+        else:
+            os.environ["AIDM_LOG_CONTENIDO"] = valor
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            gateway.log_contenido("discovery", SECRETO)
+        assert (SECRETO in log.getvalue()) == debe_salir, (valor, log.getvalue())
+        assert gateway.contenido_activo() == debe_salir
+        assert debe_salir or log.getvalue() == "", "sin la variable no se escribe nada"
+finally:
+    os.environ.pop("AIDM_LOG_CONTENIDO", None)
+    if previa is not None:
+        os.environ["AIDM_LOG_CONTENIDO"] = previa
+print("OK 18: log_contenido no escribe nada sin AIDM_LOG_CONTENIDO y escribe el texto con =1")
+
 print("\nTodo bien: el gateway de modelos funciona (en la parte que se puede comprobar sin el LLM real).")

@@ -77,6 +77,18 @@ def _escribir(linea: str) -> None:
     sys.stdout.flush()
 
 
+def contenido_activo() -> bool:
+    """Fallo 13: con AIDM_LOG_CONTENIDO=1 el log puede llevar lo que dice el cliente y lo que escribe el modelo. Apagada
+    por defecto (en Azure, los logs van a Monitor). Se mira en cada llamada, como GRABAR_LLAMADAS."""
+    return os.getenv("AIDM_LOG_CONTENIDO", "").strip().lower() in ("1", "si", "sí", "true")
+
+
+def log_contenido(etiqueta: str, texto) -> None:
+    """Fallo 13: escribe `texto` (datos del cliente) en el log solo si AIDM_LOG_CONTENIDO está activa."""
+    if contenido_activo():
+        _escribir(f"[{etiqueta}] (contenido, AIDM_LOG_CONTENIDO=1)\n{texto}")
+
+
 # --- Fallo 95: un modelo que no está en el plan del proveedor se salta ---
 # El 14 nov, Mistral Large 4 contestó 403 «This model is not available in your subscription tier» (tier_not_allowed)
 # en las 7 llamadas de redacción; LiteLLM reintentó cada una dos veces antes de pasar a Gemini. Ese error no se arregla

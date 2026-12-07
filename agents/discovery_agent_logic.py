@@ -627,9 +627,13 @@ def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]
     )
 
     raw_output = response.choices[0].message.content or ""
-    print(f"Raw output del agente de discovery:\n{raw_output}\n")
+    gateway.log_contenido("discovery", f"Raw output del agente:\n{raw_output}")  # fallo 13: lo que dice el cliente
     parsed_output = _parse_plan(raw_output, allowed_fields)
-    print(f"Parsed output del agente de discovery:\n{parsed_output}\n")
+    gateway.log_contenido("discovery", f"Parsed output del agente:\n{parsed_output}")
+    # Fallo 13: en el log, solo qué campos cambian y el estado, sin valores
+    campos = [str(upd.get("field_key")) for upd in parsed_output.get("updates", [])]
+    print(f"[discovery] El modelo actualiza {len(campos)} campos" + (f": {', '.join(campos)}" if campos else "")
+          + f" · estado: {parsed_output.get('update_status') or 'sin cambio'}")
 
     return parsed_output
 

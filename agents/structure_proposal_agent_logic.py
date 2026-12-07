@@ -57,5 +57,7 @@ def build_structure_proposal(problem_case, chat_history: list[dict[str, str]] | 
     
     result = crew.kickoff()
 
-    print(getattr(result, "raw", str(result)))
-    return getattr(result, "raw", str(result))
+    propuesta = getattr(result, "raw", str(result))
+    print(f"[estructura] Propuesta generada: {len(propuesta)} caracteres")  # fallo 13: el texto, solo con AIDM_LOG_CONTENIDO=1
+    gateway.log_contenido("estructura", propuesta)
+    return propuesta

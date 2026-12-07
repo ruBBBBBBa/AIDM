@@ -381,7 +381,8 @@ def resumir_solucion(propuesta_solucion: str, agents_config: dict) -> str:
 
     # Fallo 65: sin emojis, para que las 7 fases del roadmap no copien el estilo
     resumen = sin_emojis(getattr(result, "raw", str(result))) if result else ""
-    print(f"\n\n\n=========================================================================================\n RESUMEN DE LA SOLUCIÓN: {resumen}\n ========================================================================================= \n\n\n")
+    print(f"[roadmap_builder] Resumen de la solución: {len(resumen)} caracteres")  # fallo 13: el texto, solo con AIDM_LOG_CONTENIDO=1
+    gateway.log_contenido("roadmap_builder", f"RESUMEN DE LA SOLUCIÓN:\n{resumen}")
     return resumen
 
 
