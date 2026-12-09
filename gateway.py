@@ -17,6 +17,8 @@ gastado de los cupos gratuitos (precios y cupos, en el yaml). Con GRABAR_LLAMADA
 pruebas_modelos/comparar.py. Llevan datos del cliente: esa carpeta no se sube.
 """
 import asyncio
+import concurrent.futures
+import contextvars
 import json
 import logging
 import os
@@ -707,13 +709,75 @@ async def _acompletion_con_turno(*args, **kwargs):
     return await _acompletion_con_turno.original(*args, **kwargs)
 
 
+# --- Fallo 147: un solo event loop para las llamadas con reservas ---
+# litellm.completion con reservas abre un event loop nuevo en cada llamada y lo cierra al volver, y el LoggingWorker de
+# LiteLLM (que está ligado a un loop) se quedaba con el log de cada llamada sin procesar: 100 llamadas dejaban 100
+# tareas en cola y un aviso «event loop changed» por llamada. Ahora el gateway manda la llamada asíncrona a un loop que
+# vive en su propio hilo mientras el proceso esté en marcha, y el worker procesa su cola en él.
+ESPERA_MAXIMA_LLAMADA = 1800  # s: un hilo no se queda colgado para siempre si la llamada no vuelve
+_loop: asyncio.AbstractEventLoop | None = None
+_hilo_del_loop: threading.Thread | None = None
+_bloqueo_loop = threading.Lock()
+
+
+def _loop_del_gateway() -> asyncio.AbstractEventLoop:
+    global _loop, _hilo_del_loop
+    with _bloqueo_loop:
+        if _loop is None or _hilo_del_loop is None or not _hilo_del_loop.is_alive():
+            nuevo = asyncio.new_event_loop()
+            hilo = threading.Thread(target=nuevo.run_forever, name="aidm-gateway-loop", daemon=True)
+            hilo.start()
+            _loop, _hilo_del_loop = nuevo, hilo
+        return _loop
+
+
+def en_el_loop(funcion_async, *args, **kwargs):
+    """Ejecuta `funcion_async(*args, **kwargs)` en el loop del gateway y espera su resultado (como mucho
+    ESPERA_MAXIMA_LLAMADA s). La corrutina corre con una copia del contexto de quien llama, así que sus ContextVar
+    (la sesión de la base de datos, por ejemplo) se ven dentro. Desde el propio hilo del loop no se puede esperar."""
+    loop = _loop_del_gateway()
+    if threading.current_thread() is _hilo_del_loop:
+        raise RuntimeError("Llamada síncrona al gateway desde su propio event loop: se bloquearía. Dentro de una "
+                           "corrutina usa «await litellm.acompletion(...)».")
+    contexto = contextvars.copy_context()
+    resultado: concurrent.futures.Future = concurrent.futures.Future()
+    tareas: list[asyncio.Task] = []
+    abandonada = threading.Event()
+
+    def lanzar() -> None:
+        if abandonada.is_set():
+            return
+        tarea = loop.create_task(funcion_async(*args, **kwargs), context=contexto)
+        tareas.append(tarea)
+
+        def terminada(t: asyncio.Task) -> None:
+            if t.cancelled():
+                resultado.cancel()
+            elif t.exception() is not None:
+                resultado.set_exception(t.exception())
+            else:
+                resultado.set_result(t.result())
+        tarea.add_done_callback(terminada)
+
+    loop.call_soon_threadsafe(lanzar)
+    try:
+        return resultado.result(timeout=ESPERA_MAXIMA_LLAMADA)
+    except TimeoutError:
+        abandonada.set()
+        for tarea in tareas:
+            loop.call_soon_threadsafe(tarea.cancel)
+        raise TimeoutError(f"La llamada al modelo no ha vuelto en {ESPERA_MAXIMA_LLAMADA} s; se cancela") from None
+
+
 def _llamar(original, args, kwargs):
     """Fallo 95: sin reservas, LiteLLM reintenta en la misma llamada aunque el error sea de plan. Aquí el primer intento
     va sin reintentos y, si el error no es de plan, se repite con los que quedan (los mismos intentos en total que
     antes). Con reservas, los reintentos los corta _num_reintentos()."""
     reintentos = int(kwargs.get("num_retries") or 0)
     if kwargs.get("fallbacks"):
-        return original(*args, **kwargs)  # cada modelo de la lista espera su turno en _acompletion_con_turno
+        # Fallo 147: por el loop del gateway y con la acompletion de LiteLLM sin envolver: cada modelo de la lista espera
+        # su turno en _acompletion_con_turno (esta llamada, no, para no tomar dos veces el del primero)
+        return en_el_loop(_acompletion_con_turno.original, *args, **kwargs)
     espera = _esperar_turno(kwargs)  # fallo 96: sin reservas, la llamada va directa al modelo
     if espera > 0:
         time.sleep(espera)
