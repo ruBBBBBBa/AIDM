@@ -538,17 +538,13 @@ def _build_assistant_reply(
             )
         return "El contexto ya estaba completo. Si quieres, pasamos al diseño de solución."
 
-    if changed_fields:
-        updated_list = ", ".join(changed_fields[:4])
-        return (
-            f"He actualizado la información en: {updated_list}. "
-            "Para terminar el alcance, necesito que me confirmes algunos datos pendientes."
-        )
+    # Fallo 8: sin los nombres internos de los campos. Si no se guardó nada es que el modelo falló, y no se dice que se guardó
+    if not changed_fields:
+        return "No he podido procesar tu mensaje. ¿Puedes repetirlo, por favor?"
 
-    first_pending = pending[0]
-    field_meta = problem_case_after.get(first_pending, {})
-    next_question = field_meta.get("description") or f"¿Puedes aportar más detalle sobre {first_pending}?"
-    return f"Gracias, ya tengo ese contexto. Para avanzar, necesito este dato: {next_question}"
+    first_pending, _, descripcion = pending[0].partition(": ")  # «campo: descripción»
+    next_question = descripcion or (problem_case_after.get(first_pending) or {}).get("description") or "algún dato más del caso"
+    return f"Gracias, lo he guardado. Para avanzar, necesito este dato: {next_question}"
 
 
 def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]] | None) -> dict[str, Any]:
@@ -629,9 +625,13 @@ def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]
     )
 
     raw_output = response.choices[0].message.content or ""
-    print(f"Raw output del agente de discovery:\n{raw_output}\n")
+    gateway.log_contenido("discovery", f"Raw output del agente:\n{raw_output}")  # fallo 13: lo que dice el cliente
     parsed_output = _parse_plan(raw_output, allowed_fields)
-    print(f"Parsed output del agente de discovery:\n{parsed_output}\n")
+    gateway.log_contenido("discovery", f"Parsed output del agente:\n{parsed_output}")
+    # Fallo 13: en el log, solo qué campos cambian y el estado, sin valores
+    campos = [str(upd.get("field_key")) for upd in parsed_output.get("updates", [])]
+    print(f"[discovery] El modelo actualiza {len(campos)} campos" + (f": {', '.join(campos)}" if campos else "")
+          + f" · estado: {parsed_output.get('update_status') or 'sin cambio'}")
 
     return parsed_output
 

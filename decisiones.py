@@ -161,22 +161,22 @@ def _eleccion(decision: dict | None, criterios: dict) -> tuple[str, float] | Non
 def estado_respuesta(campo: str, descripcion: str, pregunta: str, respuesta: str) -> tuple[str, float] | None:
     """('dato' | 'no_lo_sabe' | 'no_aplica' | 'no_responde' | 'vaga', confianza) o None si el modelo no está
     disponible."""
-    inicio = time.monotonic()
+    inicio, hora = time.monotonic(), time.strftime("%H:%M:%S")  # la hora de envío, para ver si coincidían
     respuestas = decidir(texto_estado(campo, descripcion, pregunta, respuesta), {"estado": PREGUNTA_ESTADO})
     resultado = _eleccion((respuestas or {}).get("estado"), PREGUNTA_ESTADO["criteria"])
     if resultado:
         print(f"[decisiones] estado_respuesta · {campo} · {resultado[0]} ({resultado[1]:.2f}) · "
-              f"{time.monotonic() - inicio:.1f} s")
+              f"{time.monotonic() - inicio:.1f} s · enviada a las {hora}")
     return resultado
 
 def despliegue_recomendado(datos: dict[str, str]) -> tuple[str, float] | None:
     """Fallo 70: ('cloud' | 'hibrido' | 'on_premises' | 'sin_datos', confianza) con los datos del cliente
     ({campo: texto}), o None si el modelo no está disponible."""
-    inicio = time.monotonic()
+    inicio, hora = time.monotonic(), time.strftime("%H:%M:%S")
     respuestas = decidir(texto_despliegue(datos), {"despliegue": PREGUNTA_DESPLIEGUE}, tiempo=TIEMPO_PLATAFORMA)
     resultado = _eleccion((respuestas or {}).get("despliegue"), PREGUNTA_DESPLIEGUE["criteria"])
     if resultado:
-        print(f"[decisiones] despliegue · {resultado[0]} ({resultado[1]:.2f}) · {time.monotonic() - inicio:.1f} s")
+        print(f"[decisiones] despliegue · {resultado[0]} ({resultado[1]:.2f}) · {time.monotonic() - inicio:.1f} s · enviada a las {hora}")
     return resultado
 
 
@@ -187,7 +187,7 @@ def usos(campo: str, texto: str, nombres: list[str]) -> dict[str, tuple[str, flo
     for desde in range(0, len(nombres), USOS_POR_LLAMADA):
         grupo = nombres[desde:desde + USOS_POR_LLAMADA]
         preguntas = {f"uso_{i}": pregunta_uso(nombre) for i, nombre in enumerate(grupo, 1)}
-        inicio = time.monotonic()
+        inicio, hora = time.monotonic(), time.strftime("%H:%M:%S")
         respuestas = decidir(texto_uso(campo, texto), preguntas, tiempo=TIEMPO_PLATAFORMA)
         if respuestas is None:
             return None
@@ -197,5 +197,5 @@ def usos(campo: str, texto: str, nombres: list[str]) -> dict[str, tuple[str, flo
                 resultado[nombre] = eleccion
         print(f"[decisiones] usos · {campo} · " + ", ".join(
             f"{n}: {resultado[n][0]} ({resultado[n][1]:.2f})" for n in grupo if n in resultado)
-            + f" · {time.monotonic() - inicio:.1f} s")
+            + f" · {time.monotonic() - inicio:.1f} s · enviada a las {hora}")
     return resultado

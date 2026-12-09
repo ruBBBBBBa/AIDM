@@ -13,3 +13,8 @@ data_structures/posicionamiento.json
 data_structures/cupos_gemini.json
 probar.py
 *.gguf
+aidmENV/
+venv/
+.venv/
+env/
+node_modules/

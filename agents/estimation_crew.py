@@ -26,7 +26,7 @@ import gateway
 from utils import (_CANTIDAD_RE, _IMPORTE as _IMPORTE_CLIENTE, _make_agent, _normalize_text, _valor_cantidad, build_llm,
                    contexto_cliente, es_valor_de_relleno, load_agents_config, md_to_html,
                    necesita_puerta_de_enlace, PUERTA_DE_ENLACE, regla_integration_runtime,
-                   regla_puerta_de_enlace)
+                   regla_puerta_de_enlace, sin_otros_alfabetos)
 
 logger = logging.getLogger("aidm")
 
@@ -236,6 +236,13 @@ class ComponenteCoste(BaseModel):
     def _numerico(cls, valor: Any) -> Any:
         return _a_numero(valor)
 
+    @field_validator("componente", "unidad", "referencia", mode="after")
+    @classmethod
+    def _sin_otros_alfabetos(cls, valor: str) -> str:
+        """Fallo 142: el 3 dic, «e 히strico» salió en la referencia de un componente: estos textos no pasan por md_to_html,
+        que es donde se quitan (fallo 80) los caracteres de otro alfabeto que se le escapan al modelo."""
+        return sin_otros_alfabetos(valor)
+
     @field_validator("categoria", mode="before")
     @classmethod
     def _categoria_sin_tildes(cls, valor: Any) -> Any:
@@ -289,6 +296,47 @@ def _notas_de_tarifa() -> dict[str, str]:
                 for fila in csv.DictReader(f, skipinitialspace=True) if (fila.get("Nota") or "").strip()}
 
 
+# Fallo 141: el equipo se inventaba perfiles que no están en la tabla («Especialista en integración de sensores IoT»,
+# «Consultor de cumplimiento GDP») y salían sin tarifa. La columna Cubre de bd/costes_perfil.csv dice, con palabras
+# separadas por «|», qué trabajo hace cada perfil. Una palabra de 3 letras o menos (api, bi, iot) solo vale entera, con
+# una «s» final opcional (apis, kpis); las demás, al principio de palabra, para que valgan los plurales (sensor →
+# sensores). Se sustituye solo si el nombre encaja con UN perfil; con varios, queda sin tarifa y el aviso dice cuáles.
+def _cubre_de_tarifas() -> dict[str, list[str]]:
+    """{perfil: palabras de su columna Cubre}; vacío si no hay CSV o la columna."""
+    if not CSV_TARIFAS.exists():
+        return {}
+    with open(CSV_TARIFAS, encoding="utf-8-sig", newline="") as f:
+        filas = list(csv.DictReader(f, skipinitialspace=True))
+    return {(fila.get("Perfil") or "").strip(): [p.strip() for p in (fila.get("Cubre") or "").split("|") if p.strip()]
+            for fila in filas if (fila.get("Perfil") or "").strip()}
+
+
+CUBRE_DE_PERFILES = {perfil: palabras for perfil, palabras in _cubre_de_tarifas().items() if palabras}
+_PATRON_CUBRE = {perfil: re.compile("|".join((rf"\b{re.escape(_normalize_text(w))}s?\b" if len(w) <= 3 else
+                                              rf"\b{re.escape(_normalize_text(w))}") for w in palabras))
+                 for perfil, palabras in CUBRE_DE_PERFILES.items()}
+_CLAVES_PERFIL = {_clave_perfil(p) for p in PERFILES_CON_TARIFA}
+
+
+def perfiles_que_encajan(texto: str) -> list[str]:
+    """Fallo 141: los perfiles de la tabla cuya columna Cubre encaja con el nombre de un perfil o una función."""
+    normalizado = _normalize_text(texto or "")
+    return [perfil for perfil, patron in _PATRON_CUBRE.items() if patron.search(normalizado)]
+
+
+def _etiqueta(nombre: str) -> str:
+    """Fallo 141: el nombre que dio el modelo hasta su primer «(» o «:» (sin el detalle, que quedaría anidado en el
+    paréntesis de la sustitución): «Especialista en integración (gateways, MQTT…)» → «Especialista en integración»."""
+    corto = re.split(r"[(:]", nombre or "", maxsplit=1)[0].strip()
+    return corto or (nombre or "").strip()
+
+
+def _encaja_con_varios(texto: str) -> str:
+    """Fallo 141: « (encaja con varios perfiles de la tabla: A, B)» si el nombre no se puede asignar a uno solo."""
+    candidatos = perfiles_que_encajan(texto)
+    return f" (encaja con varios perfiles de la tabla: {', '.join(candidatos)})" if len(candidatos) > 1 else ""
+
+
 # Fallo 118: la gestión del proyecto tiene perfil en la tabla. El 21 nov el equipo la llamó «Gestión del Proyecto y
 # Coordinación del Servicio (Project Management / Scrum Master)» y salió «sin tarifa». Solo se reconocen nombres que
 # dicen gestión, jefatura o dirección del proyecto; «Data Product Manager» es otro perfil
@@ -302,6 +350,7 @@ def _es_gestion_de_proyecto(nombre: str) -> bool:
 
 
 class PerfilEquipo(BaseModel):
+    _funcion: str = PrivateAttr(default="")  # fallo 141: el nombre que dio el modelo, si se sustituyó por uno de la tabla
     # El enum va solo en el esquema que ve el modelo. Python acepta cualquier nombre para no perder el
     # equipo entero por uno mal escrito: el que no tenga tarifa se marca y se avisa junto al total.
     perfil: str = Field(
@@ -318,10 +367,13 @@ class PerfilEquipo(BaseModel):
 class FuncionSinTarifa(BaseModel):
     funcion: str = Field(description="Trabajo de una persona que no encaja en ningún perfil de la tabla de tarifas "
                                      "(por ejemplo, un experto en un programa concreto del cliente). Si lo hace "
-                                     "personal del propio cliente, el nombre termina en «(equipo del cliente)»")  # 118, 136
+                                     "personal del propio cliente, el nombre termina en «(equipo del cliente)»; si lo hace "
+                                     "un proveedor, fabricante u otro tercero, en «(tercero)»")  # 118, 136, 141
     horas_mes: int = Field(default=0, description="Horas al mes que necesita en el desarrollo")
     # Fallo 55: como los perfiles, con las horas de la implantación aparte; antes el modelo partía la función en dos
     horas_mes_implantacion: int = Field(default=0, description="Horas al mes en la implantación; 0 si no participa")
+    # Fallo 141: si la función se asigna a un perfil de la tabla (columna Cubre), entra con este nivel; sin él, Middle
+    nivel: str = Field(default="", description="Opcional: Junior, Middle o Senior, el nivel que pide esta función")
 
 
 # Fallo 136: una función que hace el personal del propio cliente («Soporte de redes de las tiendas (Equipo Técnico del
@@ -334,6 +386,16 @@ _DEL_CLIENTE = re.compile(r"\b(?:equipo|personal|plantilla|departamento|area|it|
 
 def es_del_cliente(funcion: str) -> bool:
     return bool(_DEL_CLIENTE.search(_normalize_text(funcion or "")))
+
+
+# Fallo 141: lo que hace un proveedor o fabricante («Experto funcional en Mecalux Easy WMS», 3 dic) no es de Inetum ni del
+# cliente: se lista aparte, «por presupuestar con el proveedor», sin tarifa de Inetum y sin dejar el encaje provisional
+_DE_TERCEROS = re.compile(r"\b(?:terceros?|externos?|externas?|proveedor(?:es)?|fabricantes?|vendors?|suppliers?|"
+                          r"third[- ]party)\b")
+
+
+def es_de_terceros(funcion: str) -> bool:
+    return bool(_DE_TERCEROS.search(_normalize_text(funcion or "")))
 
 
 def _funcion_y_fase(nombre: str) -> tuple[str, str | None]:
@@ -384,6 +446,7 @@ class _EquipoDeUnAlcance(BaseModel):
         for f in funciones:
             nombre, fase = _funcion_y_fase(f.funcion)
             union = unidas.setdefault(_normalize_text(nombre), FuncionSinTarifa(funcion=nombre))
+            union.nivel = union.nivel or f.nivel  # fallo 141
             if fase == "implantacion":
                 horas_dev, horas_impl = 0, max(f.horas_mes, f.horas_mes_implantacion)
             else:
@@ -407,6 +470,34 @@ class _EquipoDeUnAlcance(BaseModel):
             self.perfiles.append(PerfilEquipo(perfil=PROJECT_MANAGER, nivel="Middle", horas_mes=f.horas_mes,
                                               horas_mes_implantacion=f.horas_mes_implantacion))
         self.funciones_sin_tarifa = [f for f in self.funciones_sin_tarifa if f not in gestion]
+        return self
+
+    @model_validator(mode="after")
+    def _perfil_de_la_tabla(self):
+        """Fallo 141: un perfil o una función que no está en la tabla pasa al perfil de la tabla con el que encajan sus
+        palabras (columna Cubre), si es uno solo: filas separadas, con su etiqueta y la tarifa del perfil. Una función
+        entra con el nivel que dio el modelo, o Middle si no dio ninguno. Las del cliente y las de terceros no se tocan."""
+        for p in self.perfiles:
+            if _clave_perfil(p.perfil) in _CLAVES_PERFIL:
+                continue
+            encajan = perfiles_que_encajan(p.perfil)
+            if len(encajan) == 1:
+                logger.info("El perfil «%s» no está en la tabla: encaja solo con %s", p.perfil, encajan[0])
+                p._funcion, p.perfil = _etiqueta(p.perfil), encajan[0]
+        asignadas = []
+        for f in self.funciones_sin_tarifa:
+            if es_del_cliente(f.funcion) or es_de_terceros(f.funcion):
+                continue
+            encajan = perfiles_que_encajan(f.funcion)
+            if len(encajan) == 1:
+                nivel = next((n for n in ("Junior", "Middle", "Senior") if n.lower() == f.nivel.strip().lower()), "Middle")
+                logger.info("La función «%s» encaja solo con %s: va con su tarifa (nivel %s)", f.funcion, encajan[0], nivel)
+                nuevo = PerfilEquipo(perfil=encajan[0], nivel=nivel, horas_mes=f.horas_mes,
+                                     horas_mes_implantacion=f.horas_mes_implantacion)
+                nuevo._funcion = _etiqueta(f.funcion)
+                self.perfiles.append(nuevo)
+                asignadas.append(f)
+        self.funciones_sin_tarifa = [f for f in self.funciones_sin_tarifa if f not in asignadas]
         return self
 
 
@@ -505,6 +596,8 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
     falta_dev = falta_impl = 0  # horas al mes sin tarifa, por fase
     for p in equipo.perfiles:
         nombre = p.perfil.strip().replace("|", "/")  # una barra rompería la tabla
+        if p._funcion:  # fallo 141: el perfil de la tabla con la función entre paréntesis
+            nombre += f" ({p._funcion.strip().replace('|', '/')})"
         tarifa = tarifas.get((_clave_perfil(p.perfil), p.nivel.lower()))
         h_impl = max(p.horas_mes_implantacion, 0) if con_fases else 0
         if tarifa is None:
@@ -512,7 +605,7 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
             filas.append(f"| {nombre} | {p.nivel} | sin tarifa | {p.horas_mes} | {h_impl} |" if con_fases
                          else f"| {nombre} | {p.nivel} | {p.horas_mes} | sin tarifa | no se suma |")
             no_sumados.append(f"{nombre} ({p.nivel}, {p.horas_mes} h/mes"
-                              + (f" y {h_impl} h/mes en implantación)" if h_impl else ")"))
+                              + (f" y {h_impl} h/mes en implantación)" if h_impl else ")") + _encaja_con_varios(p.perfil))
             falta_dev += max(p.horas_mes, 0)
             falta_impl += h_impl
             continue
@@ -561,6 +654,7 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
     # Funciones que el agente no pudo asignar a un perfil con tarifa: tampoco se suman
     # Fallo 55: cada una con sus horas en el desarrollo y en la implantación, como los perfiles
     del_cliente = []  # fallo 136: las del personal del cliente, aparte
+    de_terceros = []  # fallo 141: las de un proveedor o fabricante, aparte
     for f in equipo.funciones_sin_tarifa:
         nombre = f.funcion.strip().replace("|", "/")
         if not nombre:
@@ -577,7 +671,10 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
         if es_del_cliente(nombre):
             del_cliente.append(texto)
             continue
-        no_sumados.append(texto)
+        if es_de_terceros(nombre):
+            de_terceros.append(texto)
+            continue
+        no_sumados.append(texto + _encaja_con_varios(nombre))
         falta_dev += h_dev
         falta_impl += h_impl
     if no_sumados:
@@ -585,12 +682,15 @@ def _calcular_equipo(equipo: _EquipoDeUnAlcance, tarifas: dict[tuple[str, str], 
     if del_cliente:
         lineas += ["", "A cargo del cliente (dedicación de su propio equipo; no es coste de Inetum ni se presupuesta): "
                        f"{'; '.join(del_cliente)}."]
+    if de_terceros:
+        lineas += ["", "Horas de terceros, por presupuestar con el proveedor (no son tarifa de Inetum ni del cliente): "
+                       f"{'; '.join(de_terceros)}."]
     # Fallo 42 (C16): para el encaje, un mínimo por lo que falta, a la tarifa más baja de la tabla
     tarifa_minima = min(tarifas.values(), default=0.0)
     falta_min = tarifa_minima * (falta_dev * dev_min + falta_impl * meses_impl)
     falta_max = tarifa_minima * (falta_dev * dev_max + falta_impl * meses_impl)
     return {"mensual": mensual_dev, "total_min": total_min, "total_max": total_max,
-            "meses_min": meses_min, "meses_max": meses_max, "no_sumados": no_sumados, "del_cliente": del_cliente,
+            "meses_min": meses_min, "meses_max": meses_max, "no_sumados": no_sumados, "del_cliente": del_cliente, "de_terceros": de_terceros,
             "meses_implantacion": meses_impl, "desarrollo_min": desarrollo_min, "desarrollo_max": desarrollo_max,
             "implantacion": implantacion,
             "horas_sin_tarifa": falta_dev, "horas_sin_tarifa_impl": falta_impl, "tarifa_minima": tarifa_minima,
@@ -784,6 +884,84 @@ def _cambio() -> dict:
         datos = {}
     return {"usd_por_eur": float(datos.get("usd_por_eur") or 1.0), "fecha": str(datos.get("fecha") or ""),
             "fuente": str(datos.get("fuente") or "")}
+
+
+# Fallo 138: una cantidad en GB o TB que pasa con creces del volumen mensual del caso. El 3 dic salieron Pub/Sub con
+# 450.000 GB, BigQuery con 1.400 TB y Dataplex con 1.400.000 GB para 1,2–1,5 TB al mes: un ×1000 en la cantidad.
+_VOLUMEN = re.compile(r"(\d[\d.,]*)\s*(pb|tb|gb)\b", re.IGNORECASE)
+_GB_DE = {"pb": 1_000_000, "tb": 1_000, "gb": 1}
+# GB o TB en cualquier parte de la unidad («GB ingeridos», «TB analizado»), pero no «GB-segundo» ni «GB-hora»
+_UNIDAD_DE_DATOS = re.compile(r"\b(tb|gb)\b(?![\s-]*(?:segundos?|horas?|seconds?|hours?))")
+
+
+def _veces_maximas_volumen() -> float:
+    """Fallo 138: cuántas veces el volumen mensual del caso puede valer una cantidad en GB o TB antes de avisar
+    (volumen_de_datos.veces_maximas en data_structures/costes.yaml); 20 si no está."""
+    try:
+        datos = (yaml.safe_load(COSTES_YAML.read_text(encoding="utf-8")) or {}).get("volumen_de_datos") or {}
+        return float(datos.get("veces_maximas") or 20)
+    except (OSError, yaml.YAMLError, ValueError, TypeError):
+        return 20.0
+
+
+# Fallo 144: el 7 dic, Valdeluna dio «600 GB al mes y 15 TB de histórico» y la mayor cifra (15 TB) pasó a ser «lo
+# mensual»: el umbral del 138 quedó en 300 TB. Lo que habla de un histórico (lo que ya hay almacenado) va aparte
+_HISTORICO = re.compile(r"hist[oó]ric|acumulad|ya almacenad|existente|stock|inicial|archiv", re.IGNORECASE)
+_AL_MES = re.compile(r"\bmes(es)?\b|mensual", re.IGNORECASE)
+
+
+def _volumenes_en_gb(problem_case: dict | None) -> tuple[float, float]:
+    """Fallo 144: (lo mensual, el histórico) de volumen_de_datos, en GB: la mayor cifra de cada uno. Es histórico la cifra
+    cuyo trozo del texto (entre comas, puntos, «y» o paréntesis) habla de histórico, stock o carga inicial sin decir «al
+    mes»; las demás son lo mensual. 0 si el caso no da ninguna."""
+    mensual, historico = [], []
+    for trozo in re.split(r"[;\n()]|\.(?!\d)|,(?!\d)|\s+(?:y|e|and)\s+", _valor_del_caso(problem_case, "volumen_de_datos")):
+        destino = historico if _HISTORICO.search(trozo) and not _AL_MES.search(trozo) else mensual
+        for n, u in _VOLUMEN.findall(trozo):
+            n = _a_numero(n)
+            if isinstance(n, (int, float)):
+                destino.append(n * _GB_DE[u.lower()])
+    return max(mensual, default=0.0), max(historico, default=0.0)
+
+
+def _volumen_en_gb(problem_case: dict | None) -> float:
+    """Fallo 138: la mayor cifra mensual en GB, TB o PB de volumen_de_datos («1,2 TB a 1,5 TB mensuales» → 1.500), en GB;
+    0 si el caso no da ninguna. Fallo 144: sin la del histórico."""
+    return _volumenes_en_gb(problem_case)[0]
+
+
+def _cantidad_de_datos(c, con_unicos: bool = False) -> tuple[float, str] | None:
+    """(cantidad al mes, «GB» o «TB») de un componente cuya unidad es de datos, o None. Con fila de la tabla, el uso que
+    dio el modelo en la unidad de la fila. Lo de pago único no es un volumen mensual, salvo con `con_unicos`."""
+    fila = PRECIOS_CLOUD.get(c.tarifa.strip().lower()) if c.tarifa else None
+    if fila:
+        unidad, cantidad = fila["unidad"], c._cantidad or 0
+    elif c.periodicidad == "unico" and not con_unicos:
+        return None
+    else:
+        unidad, cantidad = c.unidad, c.unidades / (12 if c.periodicidad == "anual" else 1)
+    m = _UNIDAD_DE_DATOS.search(_normalize_text(unidad))
+    return (cantidad, m.group(1)) if m else None
+
+
+def _cantidades_de_mas(componentes: list, problem_case: dict | None) -> list[tuple]:
+    """Fallo 138: (componente, cantidad al mes, volumen del caso, unidad) de los componentes en GB o TB cuya cantidad
+    pasa de `veces_maximas` veces el volumen mensual del caso; volumen y cantidad en la unidad del componente.
+    Fallo 144: más el histórico, que el almacenamiento de ese stock puede valer entero."""
+    mensual_gb, historico_gb = _volumenes_en_gb(problem_case)
+    if not mensual_gb and not historico_gb:
+        return []
+    umbral_gb = _veces_maximas_volumen() * mensual_gb + historico_gb
+    salida = []
+    for c in componentes:
+        datos = _cantidad_de_datos(c)
+        if not datos:
+            continue
+        cantidad, unidad = datos
+        por_unidad = _GB_DE[unidad]
+        if cantidad * por_unidad > umbral_gb:
+            salida.append((c, cantidad, (mensual_gb or historico_gb) / por_unidad, unidad.upper()))
+    return salida
 
 
 def _cargar_precios() -> dict[str, dict]:
@@ -1384,6 +1562,29 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
                       f"presupuesto del cliente ({_eur(presupuesto)}). {motivo_revisar}"
                       f"{'Va sumado' if uno else 'Van sumados'} en el total, que puede estar inflado.")
 
+    # Fallo 138: GB o TB que pasan con creces del volumen mensual que dijo el cliente (un ×1000 en la cantidad)
+    de_mas = _cantidades_de_mas(sumados, problem_case)
+    if de_mas:
+        detalle = _lista([f"{c.componente} ({_cifra(cantidad)} {unidad} al mes frente a los {_cifra(volumen)} {unidad} "
+                          "que dijo el cliente)" for c, cantidad, volumen, unidad in de_mas])
+        avisos.append(f"Ojo: revisa la cantidad de {escape(detalle)}: pasa de {_cifra(_veces_maximas_volumen())} veces "
+                      f"el volumen mensual del caso. {'Va sumado' if len(de_mas) == 1 else 'Van sumados'} en el total, "
+                      "que puede estar inflado.")
+
+    # Fallo 144: el caso habla de un histórico con tamaño. Su almacenamiento (mensual) no puede faltar; la carga inicial,
+    # si no está valorada, se dice en los supuestos en vez de inventar un importe
+    supuestos = list(report.supuestos)
+    historico_gb = _volumenes_en_gb(problem_case)[1]
+    if historico_gb:
+        tamano = f"{_cifra(historico_gb / 1_000)} TB" if historico_gb >= 1_000 else f"{_cifra(historico_gb)} GB"
+        con_datos = [(c, _cantidad_de_datos(c, con_unicos=True)) for c in componentes]
+        if not any(d and c.periodicidad != "unico" and d[0] * _GB_DE[d[1]] >= historico_gb / 2 for c, d in con_datos):
+            avisos.append(f"Ojo: el caso habla de un histórico de {tamano} y ningún componente valora su almacenamiento: "
+                          "el total puede no incluir su coste mensual.")
+        if not any(d and c.periodicidad == "unico" for c, d in con_datos):
+            supuestos.append(f"Carga inicial del histórico ({tamano}): no está valorada. Por determinar, requiere el "
+                             "precio de la transferencia o la ingesta; no se ha supuesto ningún importe.")
+
     if not componentes:
         avisos.append("Ojo: el total no incluye infraestructura, licencias, formación ni soporte, porque el modelo "
                       "no ha valorado ningún componente de la propuesta.")
@@ -1504,13 +1705,13 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
     )
 
     supuestos_html = ""
-    for s in report.supuestos:
+    for s in supuestos:
         supuestos_html += (
             f'<div style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.5rem 0.875rem;'
             f'background:var(--tag-bg);border-left:3px solid var(--accent);'
             f'border-radius:0 6px 6px 0;margin-bottom:0.5rem;">'
             f'<span style="color:var(--accent);font-weight:700;flex-shrink:0;">&#x2139;</span>'
-            f'<span style="font-size:0.85rem;color:var(--text);">{s}</span>'
+            f'<span style="font-size:0.85rem;color:var(--text);">{escape(s)}</span>'  # fallo 12: texto del LLM, escapado
             f'</div>'
         )
 
@@ -2070,6 +2271,12 @@ def run_estimation_crew(
             "gastan esa capacidad y no van como componentes aparte. "
             "El almacenamiento que crece con lo que entra cada mes (el lago de datos) va con acumulativo true y, en "
             "unidades, lo que entra en un mes: el programa suma lo que se va acumulando. "
+            # Fallo 144: el 7 dic, el histórico de 15 TB de Valdeluna se mezcló con lo que entra cada mes
+            "Si volumen_de_datos habla de un histórico ya existente (por ejemplo, 15 TB), no lo mezcles con lo que entra "
+            "cada mes: valóralo aparte con dos componentes. El almacenamiento de ese stock va con periodicidad mensual, "
+            "acumulativo false y, en unidades, el tamaño del histórico. Su carga inicial va con periodicidad unico y el "
+            "precio de la tabla; si la tabla no tiene fila para ella, no inventes un importe: no pongas el componente y "
+            "di en los supuestos 'Por determinar, requiere el precio de la carga inicial'. "
             "Si el precio público que conoces está en dólares, pon ese número y moneda USD, sin convertirlo: el "
             "programa lo pasa a euros con un tipo fijo. "
             "El coste del equipo (desarrollo e implantación) se calcula aparte con las tarifas de la empresa: NO lo "
@@ -2115,7 +2322,11 @@ def run_estimation_crew(
     catalogo_perfiles = (
         "Nombra cada perfil con uno de estos, tal cual, porque son los que tienen tarifa en la empresa: "
         f"{', '.join(PERFILES_CON_TARIFA)}. Es un catálogo para elegir, no una lista que haya que cubrir. "
-        "Si hace falta trabajo de una persona que no encaja en ninguno (por ejemplo, un experto en un programa concreto "
+        # Fallo 141: antes de decir que no encaja, el más cercano (columna Cubre de la tabla)
+        + ("Qué trabajo cubre cada uno: " + "; ".join(f"{p}: {', '.join(w)}" for p, w in CUBRE_DE_PERFILES.items())
+           + ". Si el trabajo de una persona tiene otro nombre (integración de sensores, cumplimiento GDPR), usa el perfil "
+           "más cercano, tal cual, en lugar de inventar uno. " if CUBRE_DE_PERFILES else "")
+        + "Solo si ningún perfil puede hacer el trabajo de una persona (por ejemplo, un experto en un programa concreto "
         "del cliente), dilo aparte como función sin perfil en la tabla de tarifas, con sus horas al mes; no inventes un "
         "perfil para ella. "
         # Fallo 118: la gestión del proyecto tiene perfil; sus horas las decide el agente, no Python
@@ -2184,6 +2395,9 @@ def run_estimation_crew(
             # Fallo 136: el trabajo del personal del cliente no es coste de Inetum
             "Si una función la hace el personal del propio cliente (su equipo de IT, por ejemplo), termina su nombre "
             "con «(equipo del cliente)»: no se presupuesta, se lista aparte como dedicación del cliente. "
+            # Fallo 141: lo que hace un proveedor o fabricante
+            "Si la hace un proveedor, fabricante u otro tercero, termina su nombre con «(tercero)»: no es coste de Inetum "
+            "ni del cliente, y se lista aparte para presupuestarla con el proveedor. "
             "Para cada perfil indica: su nombre exacto en la tabla de tarifas (primera columna), "
             "el nivel (Junior/Middle/Senior) y las horas al mes en el desarrollo (horas_mes) y en la implantación "
             "(horas_mes_implantacion), con 0 en la fase en la que no participe. 160 horas al mes es jornada completa: úsala solo para "

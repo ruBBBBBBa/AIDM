@@ -135,4 +135,25 @@ assert "NO lo incluyas como componente" in costes and "no lo añadas como compon
 assert "sku" not in costes and "coste_sin_equipo" not in costes
 print("OK 8: la tarea pide un importe por componente, sin el equipo ni la contingencia como componentes")
 
+# 9) Fallo 142: un carácter de otro alfabeto en el componente, la unidad o la referencia se quita (el 3 dic, «e 히strico»);
+#    un texto escrito entero en ese alfabeto se deja como está
+extraño = {**componente("Cloud Storage 少量", "infraestructura", 100, "mensual"),
+           "unidad": "GB 히", "referencia": "Almacenamiento de logs brutos e 히strico de 1,4 TB mensuales"}
+c = ComponenteCoste(**extraño)
+assert (c.componente, c.unidad) == ("Cloud Storage ", "GB ") and "히" not in c.referencia, c
+assert "e strico de 1,4 TB mensuales" in c.referencia
+html = _format_cost_report(informe([extraño]))
+assert "히" not in html and "少量" not in html
+entero = "이것은 한국어로 쓴 설명입니다. 이것은 한국어로 쓴 설명입니다."
+assert ComponenteCoste(**{**componente("X", "infraestructura", 1, "mensual"), "referencia": entero}).referencia == entero
+print("OK 9: los caracteres sueltos de otro alfabeto se quitan del componente, la unidad y la referencia; un texto entero en ese alfabeto se respeta")
+
+# 10) Fallo 12: los supuestos los escribe el LLM y salen escapados, como el resto de sus textos
+con_etiquetas = informe([componente("Synapse", "infraestructura", 100, "mensual")])
+con_etiquetas.supuestos = ["<script>alert(1)</script> y <b>negrita</b> & más"]
+html = _format_cost_report(con_etiquetas)
+assert "<script>" not in html and "<b>negrita</b>" not in html, "el HTML del LLM no debe entrar tal cual"
+assert "&lt;script&gt;alert(1)&lt;/script&gt; y &lt;b&gt;negrita&lt;/b&gt; &amp; más" in html
+print("OK 10: los supuestos del LLM salen escapados en el HTML de costes")
+
 print("\nTodo bien: el fallo 32 está arreglado (en la parte que se puede comprobar sin el LLM real).")

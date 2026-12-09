@@ -99,7 +99,7 @@ assert llm.model == PERFILES["calculo"][0] and llm.is_litellm
 assert llm.additional_params["metadata"] == {"aidm_tarea": "costes"}
 reservas = llm.additional_params["fallbacks"]
 assert [r["model"] for r in reservas] == PERFILES["calculo"][1:]
-assert {"model": "sambanova/gemma-4-31B-it", "num_retries": 0, "timeout": 100} in reservas  # la regla de SambaNova
+assert {"model": "cloudflare/@cf/openai/gpt-oss-120b", "num_retries": 2, "timeout": 300, "max_tokens": 8192} in reservas  # las reglas de la reserva
 assert llm.timeout == 300  # sin tope, el 3 nov el equipo esperó 2 × 600 s a Gemini
 assert gateway.parametros("cloudflare/@cf/openai/gpt-oss-120b") == {"num_retries": 2, "timeout": 300, "max_tokens": 8192}
 assert gateway.build_llm("gemini/gemini-3.6-flash").is_litellm
@@ -286,8 +286,13 @@ def completion_degenerada(*args, **kwargs):
     return respuesta_de(kwargs["model"], textos.get(kwargs["model"], "!" * 8192))
 
 
+async def acompletion_degenerada(*args, **kwargs):  # fallo 147: con reservas la llamada entra por acompletion
+    return completion_degenerada(*args, **kwargs)
+
+
 tecnico = PERFILES["tecnico"]
 original, gateway._completion_registrada.original = gateway._completion_registrada.original, completion_degenerada
+original_a, gateway._acompletion_con_turno.original = gateway._acompletion_con_turno.original, acompletion_degenerada
 try:
     textos = {tecnico[1]: parrafo * 10}  # el primero da basura y la primera reserva da un texto bueno
     log = io.StringIO()
@@ -320,6 +325,7 @@ try:
     assert r.choices[0].message.content == parrafo * 10 and len(llamadas) == 1
 finally:
     gateway._completion_registrada.original = original
+    gateway._acompletion_con_turno.original = original_a
 print("OK 10: una respuesta degenerada pasa a la siguiente reserva y, si ninguna vale, la sección lleva un aviso")
 
 # 11) Fallo 92: las peticiones de hoy a cada modelo de Gemini se guardan entre ejecuciones y vuelven a cero a las 09:00;
@@ -441,12 +447,17 @@ llamados = []
 original, gateway._completion_registrada.original = (gateway._completion_registrada.original,
                                                       lambda *a, **k: llamados.append(k["model"]) or respuesta_de(
                                                           k["model"], parrafo * 3))
+original_a = gateway._acompletion_con_turno.original  # fallo 147: con reservas entra por acompletion
+async def acompletion_vigilada(*a, **k):
+    return gateway._completion_registrada.original(*a, **k)
+gateway._acompletion_con_turno.original = acompletion_vigilada
 try:
     with contextlib.redirect_stdout(io.StringIO()):
         litellm.completion(model=redaccion[0], **gateway.parametros(gateway.ModeloDeTarea(
             redaccion[0], "visualizacion", tuple(redaccion[1:]))), messages=[])
 finally:
     gateway._completion_registrada.original = original
+    gateway._acompletion_con_turno.original = original_a
 assert llamados == [redaccion[1]], llamados
 # Sin reservas, el primer intento va sin reintentos: un error de plan se queda en uno; otro error, en los de siempre
 intentos = []
@@ -649,6 +660,214 @@ assert gateway._num_reintentos(kwargs={"model": "mistral/ministral-14b-2512"},
 assert gateway._num_reintentos(kwargs={"model": "gemini/gemini-3.6-flash"},
                                exception=Exception("503 UNAVAILABLE: high demand"))[0] == 0
 assert gateway.motivo_sin_reintento("groq/openai/gpt-oss-20b", Exception("429 Too Many Requests")) == ""
+# Fallo 100 (parte 3): los kwargs que devuelve llevan num_retries 0, para que LiteLLM no ponga «Retried: 2 times»
+for error in ("503 UNAVAILABLE: high demand", "429 Too Many Requests"):
+    modelo = "gemini/gemini-3.6-flash" if error.startswith("503") else "mistral/ministral-14b-2512"
+    n, devueltos = gateway._num_reintentos(kwargs={"model": modelo, "num_retries": 2}, exception=Exception(error))
+    assert n == 0 and devueltos["num_retries"] == 0 and devueltos["model"] == modelo, (error, devueltos)
 print("OK 16: Mistral con 429 y Gemini con 503 pasan a la reserva sin reintentar; los demás errores siguen reintentándose")
 
+# 17) Fallo 137: con reservas, cada llamada deja UNA línea (litellm 1.112 la registraba dos veces y el consumo y el cupo
+# de Gemini contaban el doble; requirements.txt fija la versión)
+log = io.StringIO()
+with contextlib.redirect_stdout(log):
+    gateway.completar(gateway.modelo("arquitectura"), [{"role": "user", "content": "hola"}], mock_response="ok")
+lineas = [l for l in log.getvalue().splitlines() if l.startswith("[gateway] arquitectura · ")]
+assert len(lineas) == 1 and "→ reserva" not in lineas[0], log.getvalue()
+print("OK 17: una llamada con reservas deja una sola línea en el log, sin reserva inventada")
+
+# 18) Fallo 13: lo que dice el cliente solo va al log con AIDM_LOG_CONTENIDO=1 (apagada por defecto)
+SECRETO = "El cliente dice: Aguas de Prueba, 15 TB"
+previa = os.environ.pop("AIDM_LOG_CONTENIDO", None)
+try:
+    for valor, debe_salir in [(None, False), ("", False), ("0", False), ("1", True), ("true", True)]:
+        if valor is None:
+            os.environ.pop("AIDM_LOG_CONTENIDO", None)
+        else:
+            os.environ["AIDM_LOG_CONTENIDO"] = valor
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            gateway.log_contenido("discovery", SECRETO)
+        assert (SECRETO in log.getvalue()) == debe_salir, (valor, log.getvalue())
+        assert gateway.contenido_activo() == debe_salir
+        assert debe_salir or log.getvalue() == "", "sin la variable no se escribe nada"
+finally:
+    os.environ.pop("AIDM_LOG_CONTENIDO", None)
+    if previa is not None:
+        os.environ["AIDM_LOG_CONTENIDO"] = previa
+print("OK 18: log_contenido no escribe nada sin AIDM_LOG_CONTENIDO y escribe el texto con =1")
+
 print("\nTodo bien: el gateway de modelos funciona (en la parte que se puede comprobar sin el LLM real).")
+
+# 19) Fallo 148: cuando un modelo falla y pasa a su reserva, el log dice el tipo y el código del error, no el texto del
+#     proveedor (que puede repetir lo que dice el cliente); un error que no es de LiteLLM pasa entero; con
+#     AIDM_LOG_CONTENIDO=1 no se toca nada; y el cupo diario del fallo 92 se sigue detectando con el filtro puesto
+import litellm
+import traceback
+
+
+class Captura(logging.Handler):
+    """Lo que escribiría el log: el mensaje y, si lo hay, su traceback (el filtro del logger actúa antes que esto)."""
+    def __init__(self):
+        super().__init__()
+        self.textos = []
+
+    def emit(self, record):
+        self.textos.append(self.format(record))
+
+
+TEXTO_DEL_PROVEEDOR = "Se ha rechazado: Aguas de Prueba, 15 TB de histórico"
+captura = Captura()
+litellm_log = logging.getLogger("LiteLLM")
+litellm_log.addHandler(captura)
+previa = os.environ.pop("AIDM_LOG_CONTENIDO", None)
+
+
+def paso_a_reserva() -> str:
+    """Groq falla con un 503 simulado: LiteLLM lo anota y prueba la reserva (que falla igual: es lo que hay)."""
+    captura.textos.clear()
+    error = litellm.ServiceUnavailableError(message=TEXTO_DEL_PROVEEDOR, model="openai/gpt-oss-20b", llm_provider="groq")
+    try:
+        gateway.completar("groq/openai/gpt-oss-20b", [{"role": "user", "content": "hola"}], mock_response=error,
+                          num_retries=0, fallbacks=[{"model": "groq/openai/gpt-oss-120b"}])
+    except Exception:
+        pass
+    return "\n".join(captura.textos)
+
+
+try:
+    salida = paso_a_reserva()
+    assert "Fallback attempt failed for model groq/openai/gpt-oss-20b: ServiceUnavailableError 503" in salida, salida
+    assert TEXTO_DEL_PROVEEDOR not in salida and "Traceback" not in salida, salida
+    os.environ["AIDM_LOG_CONTENIDO"] = "1"
+    salida = paso_a_reserva()
+    assert TEXTO_DEL_PROVEEDOR in salida and "Traceback" in salida, "con la variable no se recorta nada"
+    os.environ.pop("AIDM_LOG_CONTENIDO")
+    # Un error nuestro dentro de la llamada (no de LiteLLM) sale entero, con su traceback
+    captura.textos.clear()
+    try:
+        raise ValueError("fallo propio en el turno")
+    except ValueError as nuestro:
+        litellm_log.error("Fallback attempt failed for model %s: %s", "groq/openai/gpt-oss-20b", nuestro,
+                          exc_info=(type(nuestro), nuestro, nuestro.__traceback__))
+    assert "fallo propio en el turno" in captura.textos[0] and "Traceback" in captura.textos[0], captura.textos
+    # La línea de la llamada que falla del todo (_registrar) también lleva solo el motivo
+    assert gateway.motivo_de_error(litellm.RateLimitError(message=TEXTO_DEL_PROVEEDOR, model="m", llm_provider="groq")) \
+        == "RateLimitError 429"
+    assert TEXTO_DEL_PROVEEDOR not in gateway.motivo_de_error(Exception(TEXTO_DEL_PROVEEDOR))
+finally:
+    litellm_log.removeHandler(captura)
+    os.environ.pop("AIDM_LOG_CONTENIDO", None)
+    if previa is not None:
+        os.environ["AIDM_LOG_CONTENIDO"] = previa
+# El cupo diario del 92 sigue funcionando con el filtro (el caso 11 ya lo recorre; aquí, con el error de LiteLLM)
+assert any(isinstance(f, gateway._FiltroDeLiteLLM) for f in litellm_log.filters)
+print("OK 19: el paso a reserva dice tipo y código sin el texto del proveedor; con AIDM_LOG_CONTENIDO=1 sale entero y un error propio no se recorta")
+
+# 20) Fallo 147: las llamadas con reservas van por un solo event loop (el del gateway). La cola del LoggingWorker de LiteLLM
+#     no crece, el contexto de quien llama llega a la corrutina, varios hilos a la vez vuelven cada uno con lo suyo, la
+#     espera tiene límite y llamar a la versión síncrona desde el propio loop da un error claro
+import contextvars
+import threading
+import time as _time
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+avisos_worker = []
+
+
+class CapturaWorker(logging.Handler):
+    def emit(self, record):
+        if "event loop changed" in record.getMessage():
+            avisos_worker.append(record.getMessage())
+
+
+captura_worker = CapturaWorker()
+logging.getLogger("LiteLLM").addHandler(captura_worker)
+modelo_con_reservas = gateway.modelo("arquitectura")
+mensajes = [{"role": "user", "content": "hola"}]
+for _ in range(30):
+    gateway.completar(modelo_con_reservas, mensajes, mock_response="ok")
+for _ in range(50):  # el worker procesa lo encolado en el loop del gateway: se espera a que vacíe
+    if GLOBAL_LOGGING_WORKER._queue is None or GLOBAL_LOGGING_WORKER._queue.qsize() == 0:
+        break
+    _time.sleep(0.1)
+cola = 0 if GLOBAL_LOGGING_WORKER._queue is None else GLOBAL_LOGGING_WORKER._queue.qsize()
+assert cola == 0, f"la cola del LoggingWorker no vacía: {cola} tras 30 llamadas"
+assert not avisos_worker, avisos_worker
+logging.getLogger("LiteLLM").removeHandler(captura_worker)
+
+# Una ContextVar puesta antes de llamar se lee dentro de la llamada (la sesión de la base de datos irá en una)
+SESION = contextvars.ContextVar("sesion_de_prueba", default="sin sesión")
+vistos = []
+real = gateway._acompletion_con_turno.original
+
+
+async def espia(*a, **k):
+    vistos.append(SESION.get())
+    return await real(*a, **k)
+
+
+gateway._acompletion_con_turno.original = espia
+try:
+    SESION.set("sesión de Ana")
+    gateway.completar(modelo_con_reservas, mensajes, mock_response="ok")
+finally:
+    gateway._acompletion_con_turno.original = real
+assert vistos and set(vistos) == {"sesión de Ana"}, vistos
+
+# Varias llamadas a la vez desde hilos distintos (como con dos informes): cada una vuelve con su respuesta y su contexto
+resultados, errores = {}, []
+
+
+def llamada(i):
+    try:
+        SESION.set(f"sesión {i}")
+        r = gateway.completar(modelo_con_reservas, mensajes, mock_response=f"respuesta {i}")
+        resultados[i] = (r.choices[0].message.content, SESION.get())
+    except Exception as exc:
+        errores.append(exc)
+
+
+hilos = [threading.Thread(target=llamada, args=(i,)) for i in range(6)]
+[h.start() for h in hilos]
+[h.join(60) for h in hilos]
+assert not errores, errores
+assert resultados == {i: (f"respuesta {i}", f"sesión {i}") for i in range(6)}, resultados
+
+# Desde el propio hilo del loop no se puede esperar: error claro, no un bloqueo
+async def desde_dentro():
+    return gateway.en_el_loop(asyncio.sleep, 0)
+
+
+try:
+    gateway.en_el_loop(desde_dentro)
+    raise AssertionError("debía fallar")
+except RuntimeError as exc:
+    assert "propio event loop" in str(exc), exc
+
+# La espera tiene límite y la tarea se cancela
+cancelada = threading.Event()
+
+
+async def lenta():
+    try:
+        await asyncio.sleep(30)
+    except asyncio.CancelledError:
+        cancelada.set()
+        raise
+
+
+limite = gateway.ESPERA_MAXIMA_LLAMADA
+gateway.ESPERA_MAXIMA_LLAMADA = 0.3
+try:
+    inicio = _time.monotonic()
+    try:
+        gateway.en_el_loop(lenta)
+        raise AssertionError("debía agotar la espera")
+    except TimeoutError as exc:
+        assert "se cancela" in str(exc), exc
+    assert _time.monotonic() - inicio < 5
+finally:
+    gateway.ESPERA_MAXIMA_LLAMADA = limite
+assert cancelada.wait(5), "la tarea no se canceló"
+print("OK 20: las llamadas con reservas van por un solo loop: cola a 0 tras 30, el contexto llega, 6 hilos a la vez, límite de espera y error claro desde el loop")

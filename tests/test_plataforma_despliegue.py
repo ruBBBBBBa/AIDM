@@ -20,6 +20,7 @@ os.chdir(RAIZ)                 # para que las rutas relativas (data_structures/�
 
 import contextlib
 import io
+import re
 import json
 import shutil
 import tempfile
@@ -127,5 +128,17 @@ print("OK 5: si recomienda la nube aunque el cliente dijera «En local», la sec
 # 6) Cada nube tiene su oferta para el centro de datos del cliente en el yaml
 assert all(p.get("hibrido") for p in plataforma._config()["proveedores"].values())
 print("OK 6: las cinco nubes tienen su oferta híbrida en hiperescalares.yaml")
+
+# 7) Cada línea [decisiones] lleva la hora de envío (para ver en una ejecución si dos decisiones coincidían)
+simular("cloud")
+salida = io.StringIO()
+with contextlib.redirect_stdout(salida):
+    decisiones.despliegue_recomendado({"sector": "Agua"})
+    decisiones.usos("evidencias", "Usan Azure", ["Azure"])
+    decisiones.decidir = lambda estado, preguntas, tiempo=None: {"estado": {"choice": "dato", "confidence": 0.9}}
+    decisiones.estado_respuesta("sector", "", "¿Sector?", "Agua")
+lineas = [l for l in salida.getvalue().splitlines() if l.startswith("[decisiones]")]
+assert len(lineas) == 3 and all(re.search(r" s · enviada a las \d\d:\d\d:\d\d$", l) for l in lineas), lineas
+print("OK 7: cada línea [decisiones] dice a qué hora se envió")
 
 print("\nTodo bien: el fallo 70 está arreglado.")

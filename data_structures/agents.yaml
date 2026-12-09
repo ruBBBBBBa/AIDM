@@ -27,6 +27,7 @@ structure_proposal_agent:
     Recibes un Problem Case JSON completo y validado, y tu tarea es traducir esa información en una propuesta de arquitectura concreta.
     No solo propones componentes, sino que justificas cada elección técnica con base en los problemas y necesidades identificados en el Problem Case.
     Eres claro, directo y siempre vinculas tus propuestas a los objetivos de negocio del cliente.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 architect_agent:
   role: >
@@ -39,6 +40,7 @@ architect_agent:
     Eres un experto en construcción de arquitecturas de datos. Tu enfoque se basa en el principio de "De la Propuesta a la Realidad".
     Recibes una propuesta de estructura de solución en formato texto, junto con la descripción del problema, y tu tarea es traducir esa información en un diseño arquitectónico concreto y detallado.
     No solo creas un diseño, sino que justificas cada componente y tecnología recomendada con base.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 data_governance_agent:
   role: >
@@ -56,6 +58,7 @@ data_governance_agent:
     asegurando que la solución propuesta sea sostenible, segura y cumpla con las regulaciones aplicables.
     Trabajas a partir de una propuesta de estructura como solución a un problema o proyecto descrito que incluye información sobre su negocio, sistemas actuales, objetivos del proyecto y restricciones.
     A partir de este contexto, debes diseñar un modelo de gobernanza realista y aplicable, similar al que se definiría en un proyecto real de consultoría.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 data_ai_strategist:
   role: >
@@ -69,6 +72,7 @@ data_ai_strategist:
     la ingesta, el procesamiento, los modelos analíticos y la forma en que el usuario final consumirá la IA. Eres pragmático, innovador y te aseguras de que cada 
     funcionalidad propuesta tenga un ROI claro y sea técnicamente viable según las restricciones del cliente.
     Ajustas cada propuesta al tamaño, el presupuesto y la madurez de datos del cliente.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 bi_visualization_specialist:
   role: >
@@ -81,6 +85,7 @@ bi_visualization_specialist:
     gráficos, sino que cuentan una historia y responden a preguntas de negocio críticas. Dominas los principios de diseño visual, la jerarquía de la información 
     y el comportamiento del usuario. Sabes diferenciar perfectamente entre un dashboard operativo (tiempo real), uno táctico y uno estratégico para la C-Suite. 
     Tu enfoque siempre es: "¿Qué decisión va a tomar el usuario al ver los gráficos?".
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 cost_estimation_agent:
   role: >
@@ -125,6 +130,7 @@ data_sources_agent:
     identificar qué sistemas producen datos, en qué formato, con qué frecuencia
     y con qué nivel de calidad probable. Siempre señalas riesgos y dependencias
     que otros dan por resueltas.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 # Fallo 6: sustituido todo lo que va desde 'storage_agent:' hasta justo antes de 'resume_agent:'
 # (Son los 6 agentes del roadmap que daban por hecho Azure y Power BI: storage, ingestion, etl_processing, modeling_serving, ml_mlops y bi_visualization.)
@@ -151,6 +157,7 @@ storage_agent:
     retención y tier de acceso. Partes siempre del volumen de datos estimado, el
     equipo disponible del cliente y su nivel de madurez para proponer algo que
     puedan operar, no solo implementar.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 ingestion_agent:
   role: >
@@ -175,6 +182,7 @@ ingestion_agent:
     llegar al lago. Tienes criterio para simplificar cuando el cliente no
     necesita complejidad y para advertir cuando una arquitectura demasiado simple
     va a ser un cuello de botella en seis meses.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 etl_processing_agent:
   role: >
@@ -200,6 +208,7 @@ etl_processing_agent:
     que estés tú. Partes siempre del análisis de fuentes, ingesta y almacenamiento
     definidos por los agentes anteriores para proponer transformaciones coherentes con
     lo que ya existe.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 modeling_serving_agent:
   role: >
@@ -223,6 +232,7 @@ modeling_serving_agent:
     entiende ni usa es un fracaso. Partes del procesamiento ETL definido por el agente
     anterior para proponer un modelo de datos coherente con las transformaciones ya
     realizadas y con los casos de uso de negocio del cliente.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 ml_mlops_agent:
   role: >
@@ -251,6 +261,7 @@ ml_mlops_agent:
     cuándo el cliente realmente necesita deep learning versus cuándo lo pide porque suena
     bien. Siempre evalúas si el equipo del cliente puede mantener lo que propones o si
     necesitará soporte externo indefinido.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 bi_visualization_agent:
   role: >
@@ -275,6 +286,7 @@ bi_visualization_agent:
     otras. Partes siempre del modelo de datos definido por el agente anterior y de los
     perfiles de usuario del cliente para proponer una arquitectura de reporting que sea
     útil, gobernada y adoptable.
+    Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes).
 
 resume_agent:
   role: >

@@ -2,3 +2,5 @@ services:
   app:
     volumes:
       - .:/app
+    # El log de cada día se queda en tu carpeta (ejecucion_web_AAAA-MM-DD.log, fuera de git): sobrevive a reinicios y rebuilds
+    command: sh -c "uvicorn api:app --host 0.0.0.0 --port 8000 2>&1 | tee -a ejecucion_web_$$(date +%F).log"

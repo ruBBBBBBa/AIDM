@@ -17,6 +17,8 @@ gastado de los cupos gratuitos (precios y cupos, en el yaml). Con GRABAR_LLAMADA
 pruebas_modelos/comparar.py. Llevan datos del cliente: esa carpeta no se sube.
 """
 import asyncio
+import concurrent.futures
+import contextvars
 import json
 import logging
 import os
@@ -75,6 +77,18 @@ def _escribir(linea: str) -> None:
     desordenadas respecto a los avisos de LiteLLM."""
     sys.stdout.write(linea + "\n")
     sys.stdout.flush()
+
+
+def contenido_activo() -> bool:
+    """Fallo 13: con AIDM_LOG_CONTENIDO=1 el log puede llevar lo que dice el cliente y lo que escribe el modelo. Apagada
+    por defecto (en Azure, los logs van a Monitor). Se mira en cada llamada, como GRABAR_LLAMADAS."""
+    return os.getenv("AIDM_LOG_CONTENIDO", "").strip().lower() in ("1", "si", "sí", "true")
+
+
+def log_contenido(etiqueta: str, texto) -> None:
+    """Fallo 13: escribe `texto` (datos del cliente) en el log solo si AIDM_LOG_CONTENIDO está activa."""
+    if contenido_activo():
+        _escribir(f"[{etiqueta}] (contenido, AIDM_LOG_CONTENIDO=1)\n{texto}")
 
 
 # --- Fallo 95: un modelo que no está en el plan del proveedor se salta ---
@@ -449,22 +463,45 @@ def escribir_cupos(momento: str = "Al empezar el informe") -> None:
                   f"{por_ejecucion}: el resto de sus llamadas irán a sus reservas (más lentas o de menos calidad)")
 
 
-class _AvisoDeCupo(logging.Handler):
+def motivo_de_error(error, texto: str = "") -> str:
+    """Fallo 148: de un error del proveedor, su tipo y su código («ServiceUnavailableError 503»), sin su texto: el texto
+    puede llevar lo que se le envió. `texto` es el mensaje, para cuando no llega la excepción."""
+    texto = texto or str(error or "")
+    tipo = type(error).__name__ if isinstance(error, BaseException) else (
+        (re.search(r"litellm\.(\w+)", texto) or re.search(r"(\w+Error)", texto) or [None, "error"])[1])
+    codigo = getattr(error, "status_code", None)
+    if not codigo:
+        codigo = (re.search(r'"code":\s*(\d{3})', texto) or re.search(r"\b([45]\d\d)\b", texto) or [None, ""])[1]
+    return f"{tipo} {codigo}".strip()
+
+
+class _FiltroDeLiteLLM(logging.Filter):
     """Fallo 92: LiteLLM escribe «Fallback attempt failed for model gemini/…: … RESOURCE_EXHAUSTED …» cuando falla un
-    modelo de la lista; ese error no llega al gateway si responde una reserva. Así se sabe que el cupo está agotado."""
+    modelo de la lista; ese error no llega al gateway si responde una reserva. Así se sabe que el cupo está agotado.
 
-    _FALLO = re.compile(r"Fallback attempt failed for model (gemini/\S+?): (.*)", re.DOTALL)
+    Fallo 148: ese mismo aviso, para cualquier modelo, dice el motivo (tipo y código) y no el texto del proveedor ni el
+    traceback, que pueden llevar lo que dice el cliente. Solo se recorta el error de LiteLLM; el de cualquier otro tipo
+    (un fallo nuestro dentro de la llamada) pasa entero. Con AIDM_LOG_CONTENIDO=1 no se toca nada."""
 
-    def emit(self, record: logging.LogRecord) -> None:
+    _FALLO = re.compile(r"Fallback attempt failed for model (\S+?): (.*)", re.DOTALL)
+
+    def filter(self, record: logging.LogRecord) -> bool:
         try:
-            # El handler de LiteLLM, que va antes, deja el mensaje ya formateado (sin args): se lee del texto. El error
-            # entero, si viene (exc_info), por si el mensaje llega recortado
             m = self._FALLO.match(record.getMessage())
-            error = str(record.exc_info[1]) if record.exc_info and record.exc_info[1] else ""
-            if m and sin_cupo_diario(f"{m.group(2)} {error}"):  # fallo 92: solo el diario
-                _anotar_gemini(m.group(1), agotado=True)
+            if not m:
+                return True
+            modelo, texto = m.groups()
+            error = record.exc_info[1] if record.exc_info and record.exc_info[1] else None
+            if modelo.startswith("gemini/") and sin_cupo_diario(f"{texto} {error or ''}"):  # fallo 92: solo el diario
+                _anotar_gemini(modelo, agotado=True)
+            del_proveedor = (error is not None and type(error).__module__.startswith("litellm")) or (
+                error is None and re.match(r"litellm\.\w+", texto) is not None)
+            if del_proveedor and not contenido_activo():
+                record.msg, record.args = f"Fallback attempt failed for model {modelo}: {motivo_de_error(error, texto)}", ()
+                record.exc_info = record.exc_text = record.stack_info = None
         except Exception:
-            pass
+            pass  # el registro nunca puede romper la llamada
+        return True
 
 
 def _sumar(modelo_usado: str, entrada, salida) -> None:
@@ -672,13 +709,75 @@ async def _acompletion_con_turno(*args, **kwargs):
     return await _acompletion_con_turno.original(*args, **kwargs)
 
 
+# --- Fallo 147: un solo event loop para las llamadas con reservas ---
+# litellm.completion con reservas abre un event loop nuevo en cada llamada y lo cierra al volver, y el LoggingWorker de
+# LiteLLM (que está ligado a un loop) se quedaba con el log de cada llamada sin procesar: 100 llamadas dejaban 100
+# tareas en cola y un aviso «event loop changed» por llamada. Ahora el gateway manda la llamada asíncrona a un loop que
+# vive en su propio hilo mientras el proceso esté en marcha, y el worker procesa su cola en él.
+ESPERA_MAXIMA_LLAMADA = 1800  # s: un hilo no se queda colgado para siempre si la llamada no vuelve
+_loop: asyncio.AbstractEventLoop | None = None
+_hilo_del_loop: threading.Thread | None = None
+_bloqueo_loop = threading.Lock()
+
+
+def _loop_del_gateway() -> asyncio.AbstractEventLoop:
+    global _loop, _hilo_del_loop
+    with _bloqueo_loop:
+        if _loop is None or _hilo_del_loop is None or not _hilo_del_loop.is_alive():
+            nuevo = asyncio.new_event_loop()
+            hilo = threading.Thread(target=nuevo.run_forever, name="aidm-gateway-loop", daemon=True)
+            hilo.start()
+            _loop, _hilo_del_loop = nuevo, hilo
+        return _loop
+
+
+def en_el_loop(funcion_async, *args, **kwargs):
+    """Ejecuta `funcion_async(*args, **kwargs)` en el loop del gateway y espera su resultado (como mucho
+    ESPERA_MAXIMA_LLAMADA s). La corrutina corre con una copia del contexto de quien llama, así que sus ContextVar
+    (la sesión de la base de datos, por ejemplo) se ven dentro. Desde el propio hilo del loop no se puede esperar."""
+    loop = _loop_del_gateway()
+    if threading.current_thread() is _hilo_del_loop:
+        raise RuntimeError("Llamada síncrona al gateway desde su propio event loop: se bloquearía. Dentro de una "
+                           "corrutina usa «await litellm.acompletion(...)».")
+    contexto = contextvars.copy_context()
+    resultado: concurrent.futures.Future = concurrent.futures.Future()
+    tareas: list[asyncio.Task] = []
+    abandonada = threading.Event()
+
+    def lanzar() -> None:
+        if abandonada.is_set():
+            return
+        tarea = loop.create_task(funcion_async(*args, **kwargs), context=contexto)
+        tareas.append(tarea)
+
+        def terminada(t: asyncio.Task) -> None:
+            if t.cancelled():
+                resultado.cancel()
+            elif t.exception() is not None:
+                resultado.set_exception(t.exception())
+            else:
+                resultado.set_result(t.result())
+        tarea.add_done_callback(terminada)
+
+    loop.call_soon_threadsafe(lanzar)
+    try:
+        return resultado.result(timeout=ESPERA_MAXIMA_LLAMADA)
+    except TimeoutError:
+        abandonada.set()
+        for tarea in tareas:
+            loop.call_soon_threadsafe(tarea.cancel)
+        raise TimeoutError(f"La llamada al modelo no ha vuelto en {ESPERA_MAXIMA_LLAMADA} s; se cancela") from None
+
+
 def _llamar(original, args, kwargs):
     """Fallo 95: sin reservas, LiteLLM reintenta en la misma llamada aunque el error sea de plan. Aquí el primer intento
     va sin reintentos y, si el error no es de plan, se repite con los que quedan (los mismos intentos en total que
     antes). Con reservas, los reintentos los corta _num_reintentos()."""
     reintentos = int(kwargs.get("num_retries") or 0)
     if kwargs.get("fallbacks"):
-        return original(*args, **kwargs)  # cada modelo de la lista espera su turno en _acompletion_con_turno
+        # Fallo 147: por el loop del gateway y con la acompletion de LiteLLM sin envolver: cada modelo de la lista espera
+        # su turno en _acompletion_con_turno (esta llamada, no, para no tomar dos veces el del primero)
+        return en_el_loop(_acompletion_con_turno.original, *args, **kwargs)
     espera = _esperar_turno(kwargs)  # fallo 96: sin reservas, la llamada va directa al modelo
     if espera > 0:
         time.sleep(espera)
@@ -697,9 +796,10 @@ def _num_reintentos(kwargs=None, exception=None, **resto):
     acompletion). Un error de plan no se reintenta: se salta el modelo y LiteLLM pasa a la siguiente reserva."""
     if fuera_del_plan(exception):
         _saltar((kwargs or {}).get("model"), exception)
-        return 0, kwargs
+        return 0, {**(kwargs or {}), "num_retries": 0}
     if sin_reintentar((kwargs or {}).get("model"), exception):  # fallo 100: Gemini con 503 o 429 por minuto
-        return 0, kwargs
+        # LiteLLM pone en el error «Retried: N times» con el num_retries de estos kwargs aunque no reintente (etiqueta falsa)
+        return 0, {**(kwargs or {}), "num_retries": 0}
     return _num_reintentos.original(kwargs=kwargs, exception=exception, **resto)
 
 
@@ -721,8 +821,10 @@ def _completion_registrada(*args, **kwargs):
         if fuera_del_plan(exc):  # fallo 95: sin reservas que respondan
             _saltar(kwargs.get("model"), exc)
         try:
+            # Fallo 148: el texto del error del proveedor solo con AIDM_LOG_CONTENIDO=1; si no, tipo y código
             _registrar(tarea, str(kwargs.get("model", "")), kwargs.get("messages"), "", None,
-                       time.monotonic() - inicio, f"{type(exc).__name__}: {exc}")
+                       time.monotonic() - inicio,
+                       f"{type(exc).__name__}: {exc}" if contenido_activo() else motivo_de_error(exc))
             if sin_cupo_diario(exc):  # fallo 92: Gemini sin cupo del día y sin reservas que respondan
                 _anotar_gemini(str(kwargs.get("model", "")), agotado=True)
         except Exception:
@@ -770,7 +872,7 @@ if not getattr(litellm.completion, "aidm_gateway", False):  # una sola vez, aunq
     _completion_registrada.original = litellm.completion
     _completion_registrada.aidm_gateway = True
     litellm.completion = _completion_registrada
-    logging.getLogger("LiteLLM").addHandler(_AvisoDeCupo())  # fallo 92
+    logging.getLogger("LiteLLM").addFilter(_FiltroDeLiteLLM())  # fallos 92 y 148
     _num_reintentos.original = litellm.utils._get_wrapper_num_retries  # fallo 95
     litellm.utils._get_wrapper_num_retries = _num_reintentos
     _acompletion_con_turno.original = litellm.acompletion  # fallo 96

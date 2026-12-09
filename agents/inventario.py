@@ -94,6 +94,10 @@ CAMPOS_DEL_CLIENTE = ("stack_tecnologico_actual", "madurez_analitica_actual", "h
 _VACIAS = {"de", "del", "la", "el", "los", "las", "en", "para", "y", "e", "con", "por", "a", "al", "su", "sus", "un",
            "una", "-"}
 _PALABRA = re.compile(r"[a-z0-9][a-z0-9.+-]*")
+# Fallo 145: palabras que el modelo añade al nombre de un servicio del cliente sin que sean parte de él («Itron API»
+# frente a «Itron»). Se quitan siempre que quede alguna palabra propia del nombre
+_GENERICAS = {"api", "apis", "plataforma", "platform", "servicio", "servicios", "service", "services", "conector",
+              "conectores", "connector", "connectors"}
 
 
 def trozos_del_cliente(problem_case: dict | None, campos: tuple[str, ...] = CAMPOS_DEL_CLIENTE) -> list[str]:
@@ -115,10 +119,11 @@ def lo_tiene_el_cliente(nombre: str, trozos: list[str]) -> bool:
     trozos_del_cliente(), aunque el trozo sea largo; sin la nube delante, si quedan al menos dos. 'TPV SQL Server' casa
     con 'sql server en local para los tpv'; 'Power BI Premium' no casa con 'power bi': lo nuevo no sale como suyo."""
     entero = re.sub(r"\s+", " ", _normalize_text(re.sub(r"\([^)]*\)?", " ", (nombre or "").translate(_GUIONES))))
-    candidatos = [set(_PALABRA.findall(entero)) - _VACIAS]
+    propias = lambda palabras: (palabras - _GENERICAS) or palabras  # fallo 145: «Itron API» casa con «Itron»
+    candidatos = [propias(set(_PALABRA.findall(entero)) - _VACIAS)]
     sin_nube = set(_PALABRA.findall(_clave(nombre))) - _VACIAS
     if len(sin_nube) >= 2:
-        candidatos.append(sin_nube)
+        candidatos.append(propias(sin_nube))
     de_cada_trozo = [set(_PALABRA.findall(t)) for t in trozos]
     return any(palabras and any(palabras <= t for t in de_cada_trozo) for palabras in candidatos)
 
