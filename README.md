@@ -86,6 +86,7 @@ Variables opcionales del `.env`:
 | `AIDM_DECISION_URL=http://127.0.0.1:8090` | Usa el modelo de decisión (ver [más abajo](#modelo-de-decisión-opcional)). Sin ella, AIDM funciona igual. |
 | `MODELO_<TAREA>=proveedor/modelo` | Pone ese modelo delante para una tarea (por ejemplo, `MODELO_COSTES=gemini/gemini-3.6-flash`); las reservas del perfil siguen detrás. |
 | `GRABAR_LLAMADAS=1` | Guarda el prompt y la respuesta de cada llamada en `pruebas_modelos/grabaciones/`, para comparar modelos después. **Llevan datos del cliente.** |
+| `AIDM_LOG_CONTENIDO=1` | Deja que el log lleve lo que dice el cliente y lo que escribe el modelo (respuesta del discovery, propuesta, resumen, texto de error del proveedor). **Apagada por defecto**: sin ella, el log solo lleva campos, tamaños y tiempos. Úsala solo para depurar en local; en Azure, los logs van a Monitor. |
 | `INFRACOST_API_KEY=ico-...` | Precios con Infracost (opcional; ver [más abajo](#infracost-opcional)). |
 
 ### 3. Comprobar que todo está bien

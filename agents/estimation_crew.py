@@ -904,35 +904,63 @@ def _veces_maximas_volumen() -> float:
         return 20.0
 
 
+# Fallo 144: el 7 dic, Valdeluna dio «600 GB al mes y 15 TB de histórico» y la mayor cifra (15 TB) pasó a ser «lo
+# mensual»: el umbral del 138 quedó en 300 TB. Lo que habla de un histórico (lo que ya hay almacenado) va aparte
+_HISTORICO = re.compile(r"hist[oó]ric|acumulad|ya almacenad|existente|stock|inicial|archiv", re.IGNORECASE)
+_AL_MES = re.compile(r"\bmes(es)?\b|mensual", re.IGNORECASE)
+
+
+def _volumenes_en_gb(problem_case: dict | None) -> tuple[float, float]:
+    """Fallo 144: (lo mensual, el histórico) de volumen_de_datos, en GB: la mayor cifra de cada uno. Es histórico la cifra
+    cuyo trozo del texto (entre comas, puntos, «y» o paréntesis) habla de histórico, stock o carga inicial sin decir «al
+    mes»; las demás son lo mensual. 0 si el caso no da ninguna."""
+    mensual, historico = [], []
+    for trozo in re.split(r"[;\n()]|\.(?!\d)|,(?!\d)|\s+(?:y|e|and)\s+", _valor_del_caso(problem_case, "volumen_de_datos")):
+        destino = historico if _HISTORICO.search(trozo) and not _AL_MES.search(trozo) else mensual
+        for n, u in _VOLUMEN.findall(trozo):
+            n = _a_numero(n)
+            if isinstance(n, (int, float)):
+                destino.append(n * _GB_DE[u.lower()])
+    return max(mensual, default=0.0), max(historico, default=0.0)
+
+
 def _volumen_en_gb(problem_case: dict | None) -> float:
-    """Fallo 138: la mayor cifra en GB, TB o PB de volumen_de_datos («1,2 TB a 1,5 TB mensuales» → 1.500), en GB; 0 si
-    el caso no da ninguna."""
-    cifras = [(_a_numero(n), u.lower()) for n, u in _VOLUMEN.findall(_valor_del_caso(problem_case, "volumen_de_datos"))]
-    return max((n * _GB_DE[u] for n, u in cifras if isinstance(n, (int, float))), default=0.0)
+    """Fallo 138: la mayor cifra mensual en GB, TB o PB de volumen_de_datos («1,2 TB a 1,5 TB mensuales» → 1.500), en GB;
+    0 si el caso no da ninguna. Fallo 144: sin la del histórico."""
+    return _volumenes_en_gb(problem_case)[0]
+
+
+def _cantidad_de_datos(c, con_unicos: bool = False) -> tuple[float, str] | None:
+    """(cantidad al mes, «GB» o «TB») de un componente cuya unidad es de datos, o None. Con fila de la tabla, el uso que
+    dio el modelo en la unidad de la fila. Lo de pago único no es un volumen mensual, salvo con `con_unicos`."""
+    fila = PRECIOS_CLOUD.get(c.tarifa.strip().lower()) if c.tarifa else None
+    if fila:
+        unidad, cantidad = fila["unidad"], c._cantidad or 0
+    elif c.periodicidad == "unico" and not con_unicos:
+        return None
+    else:
+        unidad, cantidad = c.unidad, c.unidades / (12 if c.periodicidad == "anual" else 1)
+    m = _UNIDAD_DE_DATOS.search(_normalize_text(unidad))
+    return (cantidad, m.group(1)) if m else None
 
 
 def _cantidades_de_mas(componentes: list, problem_case: dict | None) -> list[tuple]:
     """Fallo 138: (componente, cantidad al mes, volumen del caso, unidad) de los componentes en GB o TB cuya cantidad
-    pasa de `veces_maximas` veces el volumen mensual del caso; volumen y cantidad en la unidad del componente."""
-    volumen_gb = _volumen_en_gb(problem_case)
-    if not volumen_gb:
+    pasa de `veces_maximas` veces el volumen mensual del caso; volumen y cantidad en la unidad del componente.
+    Fallo 144: más el histórico, que el almacenamiento de ese stock puede valer entero."""
+    mensual_gb, historico_gb = _volumenes_en_gb(problem_case)
+    if not mensual_gb and not historico_gb:
         return []
-    veces = _veces_maximas_volumen()
+    umbral_gb = _veces_maximas_volumen() * mensual_gb + historico_gb
     salida = []
     for c in componentes:
-        fila = PRECIOS_CLOUD.get(c.tarifa.strip().lower()) if c.tarifa else None
-        if fila:  # con fila de la tabla, el uso que dio el modelo, en la unidad de la fila
-            unidad, cantidad = fila["unidad"], c._cantidad or 0
-        elif c.periodicidad == "unico":  # una carga única no es un volumen mensual
+        datos = _cantidad_de_datos(c)
+        if not datos:
             continue
-        else:
-            unidad, cantidad = c.unidad, c.unidades / (12 if c.periodicidad == "anual" else 1)
-        m = _UNIDAD_DE_DATOS.search(_normalize_text(unidad))
-        if not m:
-            continue
-        por_unidad = _GB_DE[m.group(1)]
-        if cantidad * por_unidad > veces * volumen_gb:
-            salida.append((c, cantidad, volumen_gb / por_unidad, m.group(1).upper()))
+        cantidad, unidad = datos
+        por_unidad = _GB_DE[unidad]
+        if cantidad * por_unidad > umbral_gb:
+            salida.append((c, cantidad, (mensual_gb or historico_gb) / por_unidad, unidad.upper()))
     return salida
 
 
@@ -1543,6 +1571,20 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
                       f"el volumen mensual del caso. {'Va sumado' if len(de_mas) == 1 else 'Van sumados'} en el total, "
                       "que puede estar inflado.")
 
+    # Fallo 144: el caso habla de un histórico con tamaño. Su almacenamiento (mensual) no puede faltar; la carga inicial,
+    # si no está valorada, se dice en los supuestos en vez de inventar un importe
+    supuestos = list(report.supuestos)
+    historico_gb = _volumenes_en_gb(problem_case)[1]
+    if historico_gb:
+        tamano = f"{_cifra(historico_gb / 1_000)} TB" if historico_gb >= 1_000 else f"{_cifra(historico_gb)} GB"
+        con_datos = [(c, _cantidad_de_datos(c, con_unicos=True)) for c in componentes]
+        if not any(d and c.periodicidad != "unico" and d[0] * _GB_DE[d[1]] >= historico_gb / 2 for c, d in con_datos):
+            avisos.append(f"Ojo: el caso habla de un histórico de {tamano} y ningún componente valora su almacenamiento: "
+                          "el total puede no incluir su coste mensual.")
+        if not any(d and c.periodicidad == "unico" for c, d in con_datos):
+            supuestos.append(f"Carga inicial del histórico ({tamano}): no está valorada. Por determinar, requiere el "
+                             "precio de la transferencia o la ingesta; no se ha supuesto ningún importe.")
+
     if not componentes:
         avisos.append("Ojo: el total no incluye infraestructura, licencias, formación ni soporte, porque el modelo "
                       "no ha valorado ningún componente de la propuesta.")
@@ -1663,13 +1705,13 @@ def _format_cost_report(report: CostEstimationReport, infracost_raw: str = "", e
     )
 
     supuestos_html = ""
-    for s in report.supuestos:
+    for s in supuestos:
         supuestos_html += (
             f'<div style="display:flex;align-items:flex-start;gap:0.5rem;padding:0.5rem 0.875rem;'
             f'background:var(--tag-bg);border-left:3px solid var(--accent);'
             f'border-radius:0 6px 6px 0;margin-bottom:0.5rem;">'
             f'<span style="color:var(--accent);font-weight:700;flex-shrink:0;">&#x2139;</span>'
-            f'<span style="font-size:0.85rem;color:var(--text);">{s}</span>'
+            f'<span style="font-size:0.85rem;color:var(--text);">{escape(s)}</span>'  # fallo 12: texto del LLM, escapado
             f'</div>'
         )
 
@@ -2229,6 +2271,12 @@ def run_estimation_crew(
             "gastan esa capacidad y no van como componentes aparte. "
             "El almacenamiento que crece con lo que entra cada mes (el lago de datos) va con acumulativo true y, en "
             "unidades, lo que entra en un mes: el programa suma lo que se va acumulando. "
+            # Fallo 144: el 7 dic, el histórico de 15 TB de Valdeluna se mezcló con lo que entra cada mes
+            "Si volumen_de_datos habla de un histórico ya existente (por ejemplo, 15 TB), no lo mezcles con lo que entra "
+            "cada mes: valóralo aparte con dos componentes. El almacenamiento de ese stock va con periodicidad mensual, "
+            "acumulativo false y, en unidades, el tamaño del histórico. Su carga inicial va con periodicidad unico y el "
+            "precio de la tabla; si la tabla no tiene fila para ella, no inventes un importe: no pongas el componente y "
+            "di en los supuestos 'Por determinar, requiere el precio de la carga inicial'. "
             "Si el precio público que conoces está en dólares, pon ese número y moneda USD, sin convertirlo: el "
             "programa lo pasa a euros con un tipo fijo. "
             "El coste del equipo (desarrollo e implantación) se calcula aparte con las tarifas de la empresa: NO lo "

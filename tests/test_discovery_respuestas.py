@@ -21,6 +21,8 @@ RAIZ = Path(__file__).resolve().parent.parent  # la carpeta del proyecto (este a
 sys.path.insert(0, str(RAIZ))  # para importar utils, agents, graph… desde aquí
 os.chdir(RAIZ)                 # para que las rutas relativas (data_structures/…) apunten al proyecto
 
+import contextlib
+import io
 import json
 import shutil
 import tempfile
@@ -87,7 +89,10 @@ def llm_simulado(**kwargs):
 os.environ["BIG_MODEL"] = "simulado/modelo"
 discovery.litellm.completion = llm_simulado
 historial = [{"role": "assistant", "content": "¿Tenéis equipo de datos?"}, {"role": "user", "content": RESPUESTA_REAL}]
-discovery.run_agent(RESPUESTA_REAL, chat_history=historial)
+os.environ.pop("AIDM_LOG_CONTENIDO", None)
+salida_log = io.StringIO()
+with contextlib.redirect_stdout(salida_log):  # fallo 13: se mira lo que este turno escribe en el log
+    discovery.run_agent(RESPUESTA_REAL, chat_history=historial)
 
 sistema, usuario = mensajes_enviados[0][0]["content"], mensajes_enviados[0][1]["content"]
 assert "Una respuesta negativa SÍ es un dato" in sistema
@@ -105,5 +110,30 @@ pendientes = " ".join(discovery._get_pending_fields(caso))
 for campo in ("tiene_equipo_datos", "tamano_equipo_tecnico", "tipo_de_servicio"):
     assert campo not in pendientes, f"{campo} no debe quedar pendiente"
 print("OK 4: la respuesta negativa, las 2 personas con SQL y el tipo de servicio se guardan en su campo")
+
+# 5) Fallo 8: si el LLM no da respuesta, el chat no enseña nombres internos de campo; con cambios dice que se guardó
+#    y pregunta por el primer pendiente, y sin cambios (el modelo falló) no dice que se guardó nada
+antes = {"status": "pending fields",
+         "tipo_de_servicio": {"description": "¿Qué servicio quieres?", "value": ""},
+         "sector": {"description": "¿En qué sector trabaja?", "value": ""},
+         "volumen_de_datos": {"description": "¿Cuántos datos manejáis?", "value": ""}}
+despues = {**antes, "tipo_de_servicio": {"description": "¿Qué servicio quieres?", "value": "Implantación"},
+           "sector": {"description": "¿En qué sector trabaja?", "value": "Energía"}}
+con_cambios = discovery._build_assistant_reply(antes, despues, "")
+assert con_cambios == "Gracias, lo he guardado. Para avanzar, necesito este dato: ¿Cuántos datos manejáis?", con_cambios
+assert "tipo_de_servicio" not in con_cambios and "sector" not in con_cambios
+sin_cambios = discovery._build_assistant_reply(antes, antes, "")
+assert sin_cambios == "No he podido procesar tu mensaje. ¿Puedes repetirlo, por favor?", sin_cambios
+assert "guardado" not in sin_cambios and "_" not in sin_cambios
+assert discovery._build_assistant_reply(antes, despues, "  Cuéntame más.  ") == "Cuéntame más.", "con respuesta del LLM, esa"
+print("OK 5: sin respuesta del LLM, el chat no nombra campos internos; solo dice que guardó algo si guardó algo")
+
+# 6) Fallo 13: el log del turno 3 lleva los campos que cambian y el estado, no lo que dijo el cliente ni el JSON del modelo
+log_del_turno = salida_log.getvalue()
+assert "[discovery] El modelo actualiza 4 campos: tiene_equipo_datos, tamano_equipo_tecnico, tipo_de_servicio, evidencias" \
+       " · estado: pending fields" in log_del_turno, log_del_turno
+for dato in ("8 personas de IT interno", "sin proveedores externos", "forme al equipo interno", "Raw output", "Parsed output"):
+    assert dato not in log_del_turno, f"«{dato}» no debe salir en el log sin AIDM_LOG_CONTENIDO=1"
+print("OK 6: el log del discovery lleva campos y estado, sin los valores del cliente")
 
 print("\nTodo bien: el fallo 33 está arreglado (en la parte que se puede comprobar sin el LLM real).")

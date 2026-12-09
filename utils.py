@@ -60,6 +60,8 @@ VALID_STATUSES = {"pending fields", "completed"}
 # Fallo 67: la nube en la que se diseña la solución. La pone el agente de plataforma después del discovery; no es un
 # campo que pregunte el discovery, así que no está en TEXT_FIELDS.
 PLATAFORMA_OBJETIVO = "plataforma_objetivo"
+# Fallo 19: la frase del C9 (136bd7a) para los prompts de estructura, propuesta y roadmap: el idioma lo marca el cliente
+IDIOMA_DEL_CLIENTE = "Escribe en el idioma de los datos del cliente, con su ortografía completa (en español, con tildes)."
 PROBLEM_CASE_PATH = Path("data_structures/problem_case.json")
 AGENTS_FILE = Path("data_structures/agents.yaml")
 # Fallo 116: la plantilla del informe no se toca. Cada ejecución empieza su informe desde ella (en la plataforma) y lo

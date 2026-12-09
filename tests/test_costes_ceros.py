@@ -238,6 +238,15 @@ html = _format_cost_report(informe(SYNAPSE, P1, PREMIUM, ADF), problem_case=TEXT
 assert "Ojo: Microsoft Entra ID P1, Power BI Premium y Azure Data Factory van a 0 €" in html, html
 assert "ya los tiene (Microsoft Entra ID P1 y Power BI Premium), pero no están entre lo que usa" in html, html
 assert ec._con_fila_sin_coste(ComponenteCoste(**ADF), TEXTIL).tarifa == ""
+# Fallo 145 (7 dic, Aguas de Valdeluna): «Itron API» casa con «Itron» (api es genérica), pero no con otra cosa, ni un
+# nombre que solo tiene palabras genéricas casa por ellas. Datos inventados
+from agents import inventario as inv
+tz = inv.trozos_del_cliente({"stack_tecnologico_actual": {"value": "Itron, SCADA propio y Oracle en local"}})
+assert inv.lo_tiene_el_cliente("Itron API", tz) and inv.lo_tiene_el_cliente("Plataforma Itron", tz)
+assert inv.lo_tiene_el_cliente("Conector SCADA", tz)
+assert not inv.lo_tiene_el_cliente("Landis API", tz), "otra marca no casa por «api»"
+assert not inv.lo_tiene_el_cliente("Power BI Premium", tz)
+assert inv.lo_tiene_el_cliente("API", inv.trozos_del_cliente({"stack_tecnologico_actual": {"value": "API"}}))
 assert "azure-fabric-data-factory" not in [f["id"] for f in ec._filas_precios(TEXTIL, "Azure Data Factory")]
 assert ec._con_fila_sin_coste(ComponenteCoste(**PIPES), TEXTIL).tarifa == "azure-fabric-data-factory"
 assert ec._con_fila_sin_coste(ComponenteCoste(**P1), TEXTIL).tarifa == ""
