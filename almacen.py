@@ -495,3 +495,35 @@ def leer_cupos(dia: date) -> dict:
         }
         for modelo, peticiones, agotado in filas
     }
+
+
+def guardar_informe_completo(
+    sesion_id: str,
+    html: str,
+    nombre_archivo: str,
+) -> str:
+    """Guarda un informe terminado en PostgreSQL."""
+    if not URL:
+        raise RuntimeError("PostgreSQL no está configurado")
+
+    if not html or not html.strip():
+        raise ValueError("No se puede guardar un informe vacío")
+
+    with _conexion() as con:
+        fila = con.execute(
+            """
+            INSERT INTO informes (
+                sesion_id,
+                estado,
+                fraccion,
+                html,
+                nombre_archivo,
+                terminado
+            )
+            VALUES (%s, 'hecho', 1, %s, %s, now())
+            RETURNING id
+            """,
+            (sesion_id, html, nombre_archivo),
+        ).fetchone()
+
+    return str(fila[0])

@@ -1,0 +1,44 @@
+
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+
+def test_informe_terminado_no_ejecuta_graph():
+    import api
+
+    sesion_id = "123e4567-e89b-42d3-a456-426614174000"
+
+    informe_guardado = {
+        "estado": "hecho",
+        "html": "<h1>Informe de prueba</h1>",
+        "nombre_archivo": "informe_prueba.html",
+    }
+
+    with (
+        patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(api.almacen, "existe_sesion", return_value=True),
+        patch.object(
+            api.almacen,
+            "ultimo_informe",
+            return_value=informe_guardado,
+        ),
+        patch.object(api, "run_graph") as graph,
+    ):
+        cliente = TestClient(api.app)
+        cliente.cookies.set("aidm_sesion", sesion_id)
+
+        respuesta = cliente.post(
+            "/api/chat",
+            json={
+                "prompt": "Continuar",
+                "history": [{"role": "user", "content": "Continuar"}],
+            },
+        )
+
+        assert respuesta.status_code == 200
+        assert respuesta.json()["completed"] is True
+        assert respuesta.json()["report_html"] == informe_guardado["html"]
+        assert respuesta.json()["filename"] == "informe_prueba.html"
+
+        graph.assert_not_called()

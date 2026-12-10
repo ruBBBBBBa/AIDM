@@ -69,6 +69,27 @@ def obtener_sesion(request: Request) -> str | None:
 
     return identificador
 
+
+@app.post("/api/sesion")
+def crear_sesion_navegador(response: Response):
+    """Crea una sesión nueva y la asocia al navegador."""
+    if not almacen.URL:
+        return {"modo": "archivos", "sesion_id": None}
+
+    sesion_id = almacen.crear_sesion()
+
+    response.set_cookie(
+        key=COOKIE_SESION,
+        value=sesion_id,
+        httponly=True,
+        samesite="lax",
+        secure=False,  # Solo desarrollo local con HTTP
+        max_age=60 * 60 * 24 * 7,
+    )
+
+    return {"modo": "postgresql", "sesion_id": sesion_id}
+
+
 from fastapi.staticfiles import StaticFiles
 app.mount("/assets", StaticFiles(directory="assets"), name="assets")
 lock = threading.Lock()  # problem_case.json es un único archivo: una ejecución a la vez
@@ -123,6 +144,32 @@ def _leer_informe():
     return fuentes_locales(html) if html else ""
 
 
+def _informe_terminado(sesion_id: str | None) -> dict | None:
+    """Recupera un informe completado de PostgreSQL."""
+    if not almacen.URL or not sesion_id:
+        return None
+
+    datos = almacen.ultimo_informe(sesion_id)
+
+    if not datos:
+        return None
+
+    if datos.get("estado") != "hecho":
+        return None
+
+    html = datos.get("html")
+    if not html:
+        return None
+
+    return {
+        "report_html": html,
+        "filename": (
+            datos.get("nombre_archivo")
+            or f"informe_aidm_{sesion_id}.html"
+        ),
+    }
+
+
 class ChatIn(BaseModel):
     prompt: str
     history: list[dict[str, str]]  # incluye ya el mensaje nuevo del usuario, como en Streamlit
@@ -134,11 +181,30 @@ def home():
 
 
 @app.post("/api/chat")
-def chat(body: ChatIn):
+def chat(body: ChatIn, request: Request):
     global informe
     with lock:
+
+        if almacen.URL:
+            sesion_id = obtener_sesion(request)
+
+            if sesion_id is None:
+                return JSONResponse(
+                    {"error": "No hay una sesión válida."},
+                    status_code=409,
+                )
+
+            guardado = _informe_terminado(sesion_id)
+
+            if guardado is not None:
+                return {
+                    "reply": "",
+                    "completed": True,
+                    **guardado,
+                }
+
         # Fallo 48: con el informe ya hecho, una segunda petición (otra pestaña, o en cola) lo devuelve sin llamar a run_graph.
-        if informe is not None:
+        if not almacen.URL and informe is not None:
             return {"reply": "", "completed": True, **informe}
 
         with _estado_lock:
@@ -164,6 +230,14 @@ def chat(body: ChatIn):
                 "report_html": _leer_informe(),
                 "filename": f"informe_aidm_{cliente}_{datetime.now():%Y%m%d_%H%M}.html",
             }
+
+            if almacen.URL:
+                almacen.guardar_informe_completo(
+                    sesion_id,
+                    informe["report_html"],
+                    informe["filename"],
+                )
+
             with _estado_lock:
                 estado.update(completado=True, fraccion=1.0)
             out.update(informe)
