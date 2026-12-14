@@ -14,6 +14,8 @@ from utils import PLATAFORMA_OBJETIVO, load_problem_case
 
 import gateway
 import progreso
+import almacen
+import sesion
 
 # Fallo 94: los pasos de la barra de progreso, de la plataforma al informe: plataforma, estructura, propuesta, costes,
 # perfiles y equipo, resumen y las 7 fases del roadmap. Fallo 132: y las 2 llamadas del resumidor
@@ -55,6 +57,18 @@ _avisar = None
 def plataforma_node(state: AgentState) -> AgentState:
     """Fallo 67: después del discovery se elige el hiperescalar; su nube manda en todo el informe.
     Fallo 72: lo que ha decidido sale en el chat antes de que empiecen los agentes del informe."""
+        # Crear el informe cuando empieza su generación.
+    if almacen.URL:
+        sesion_id = sesion.actual()
+        if sesion_id:
+            ultimo = almacen.ultimo_informe(sesion_id)
+
+            if ultimo is None or ultimo["estado"] not in (
+                "en_cola",
+                "generando",
+                "hecho",
+            ):
+                almacen.empezar_informe(sesion_id)
     posicionamiento.lanzar(state.get("problem_case", {}))  # fallo 135: en paralelo con las decisiones; no se espera
     progreso.pintar_pendiente()  # fallo 94: la barra sale en 0 en cuanto empieza el informe
     gateway.escribir_cupos("Al empezar el informe")  # fallo 92: cuántas peticiones de Gemini quedan hoy

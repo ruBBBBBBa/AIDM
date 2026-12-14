@@ -460,9 +460,11 @@ try:
     pos.RUTA.write_text("{}", encoding="utf-8")
     with contextlib.redirect_stdout(io.StringIO()):
         graph.plataforma_node({"problem_case": LANA})
-    assert len(hilos) == 1 and hilos[0]["target"] is pos.trabajar and hilos[0]["daemon"] is True, hilos
-    assert hilos[0]["args"][2] == pos.RUTA and not pos.RUTA.exists() and not completados
-    # Con la forma real del caso pero sin sector ni objetivo (el caso vacío del 26 nov): ni hilo ni llamada
+    assert len(hilos) == 1, hilos
+    assert hilos[0]["target"].__name__ == "run", hilos
+    assert hilos[0]["args"][0] is pos.trabajar, hilos
+    assert hilos[0]["daemon"] is True, hilos
+    assert hilos[0]["args"][3] == pos.RUTA and not pos.RUTA.exists()    # Con la forma real del caso pero sin sector ni objetivo (el caso vacío del 26 nov): ni hilo ni llamada
     hilos.clear()
     avisos_pos.clear()
     pos.RUTA.write_text("{}", encoding="utf-8")

@@ -110,20 +110,43 @@ informe = None  # {"report_html": ..., "filename": ...} cuando el caso está com
 
 
 
+
 def pintar_progreso(fraccion, texto=""):
-    """Fallo 94: guarda el avance real (0..1) y su texto para que la web lo lea."""
+    """Actualiza el progreso del informe de la sesión actual."""
+    valor = max(0.0, min(1.0, float(fraccion)))
+    mensaje = str(texto or "")
+
+    if almacen.URL:
+        sesion_id = sesion.actual()
+        if sesion_id:
+            almacen.progreso_informe(sesion_id, valor, mensaje)
+        return
+
     with _estado_lock:
         estado["generando_informe"] = True
-        estado["fraccion"] = max(0.0, min(1.0, float(fraccion)))
-        estado["texto"] = str(texto or "")
+        estado["fraccion"] = valor
+        estado["texto"] = mensaje
+
+
 
 
 def avisar(texto):
-    """Fallo 72: aviso de la plataforma. Va al estado, nunca al historial que leen los agentes."""
+    """Registra un aviso asociado a la sesión actual."""
+    mensaje = str(texto)
+
+    if almacen.URL:
+        sesion_id = sesion.actual()
+        if sesion_id:
+            almacen.aviso_informe(sesion_id, mensaje)
+        return
+
     global _n_avisos
     with _estado_lock:
         _n_avisos += 1
-        estado["avisos"] = (estado["avisos"] + [{"id": _n_avisos, "texto": str(texto)}])[-20:]
+        estado["avisos"] = (
+            estado["avisos"] + [{"id": _n_avisos, "texto": mensaje}]
+        )[-20:]
+
 
 
 def _extras_graph():
@@ -258,8 +281,27 @@ def chat(body: ChatIn, request: Request):
         return out
 
 
+
 @app.post("/api/reset")
-def reset():
+def reset(response: Response):
+    """Inicia una sesión nueva sin afectar a las anteriores."""
+
+    if almacen.URL:
+        sesion_id = almacen.crear_sesion()
+
+        response.set_cookie(
+            key=COOKIE_SESION,
+            value=sesion_id,
+            httponly=True,
+            samesite="lax",
+            secure=False,  # Solo desarrollo local
+            max_age=60 * 60 * 24 * 7,
+        )
+
+        return {"ok": True, "sesion_id": sesion_id}
+
+    # Mantener debajo el código existente del modo archivos.
+
     """Nueva sesión (solo el botón): copia la plantilla en blanco encima de problem_case.json.
     Si hay una ejecución en curso no espera ni borra nada: devuelve 409."""
     global informe
@@ -276,36 +318,133 @@ def reset():
     return {"ok": True}
 
 
+
 @app.get("/api/caso")
-def caso():
-    """Estado actual de la entrevista, para la ficha del proyecto."""
+def caso(request: Request):
+    """Recupera el caso correspondiente a la sesión del navegador."""
+    if almacen.URL:
+        sesion_id = obtener_sesion(request)
+
+        if sesion_id is None:
+            return JSONResponse(
+                {"error": "No hay una sesión válida."},
+                status_code=409,
+            )
+
+        return almacen.leer_caso(sesion_id)
+
     ruta = DATA / "problem_case.json"
     return json.loads(ruta.read_text(encoding="utf-8")) if ruta.exists() else {}
 
 
+
+
 @app.get("/api/estado")
-def get_estado():
-    """Progreso real, avisos de la plataforma y si el informe ya está hecho. Se sondea cada 3 s."""
+def get_estado(request: Request):
+    """Devuelve el progreso correspondiente a la sesión actual."""
+
+    if almacen.URL:
+        sesion_id = obtener_sesion(request)
+
+        if sesion_id is None:
+            return JSONResponse(
+                {"error": "No hay una sesión válida."},
+                status_code=409,
+            )
+
+        ultimo = almacen.ultimo_informe(sesion_id)
+
+        if ultimo is None:
+            return {
+                "ocupado": False,
+                "generando_informe": False,
+                "fraccion": 0.0,
+                "texto": "",
+                "avisos": [],
+                "completado": False,
+            }
+
+        estado_informe = ultimo["estado"]
+
+        return {
+            "ocupado": estado_informe in ("en_cola", "generando"),
+            "generando_informe": estado_informe in ("en_cola", "generando"),
+            "fraccion": ultimo["fraccion"],
+            "texto": ultimo["texto_progreso"],
+            "avisos": [
+                {"id": i + 1, "texto": aviso}
+                for i, aviso in enumerate(ultimo["avisos"] or [])
+            ],
+            "completado": estado_informe == "hecho",
+        }
+
     with _estado_lock:
         return {**estado, "avisos": list(estado["avisos"])}
 
 
+
+
 @app.get("/api/posicionamiento")
-def get_posicionamiento():
-    """Fallo 135: el cuadrante de posicionamiento, o 204 mientras no está (o si no lo habrá)."""
+def get_posicionamiento(request: Request):
+    """Recupera el posicionamiento de la sesión actual."""
+
+    if almacen.URL:
+        sesion_id = obtener_sesion(request)
+
+        if sesion_id is None:
+            return JSONResponse(
+                {"error": "No hay una sesión válida."},
+                status_code=409,
+            )
+
+        datos = almacen.leer_posicionamiento(sesion_id)
+
+        if datos is None:
+            return Response(status_code=204)
+
+        return datos
+
     ruta = DATA / "posicionamiento.json"
+
     try:
         return json.loads(ruta.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return Response(status_code=204)
 
 
+
+
 @app.get("/api/informe")
-def get_informe():
-    """El informe ya generado, para recuperarlo tras recargar la página."""
+def get_informe(request: Request):
+    """Recupera el informe correspondiente a la sesión del navegador."""
+
+    if almacen.URL:
+        sesion_id = obtener_sesion(request)
+
+        if sesion_id is None:
+            return JSONResponse(
+                {"error": "No hay una sesión válida."},
+                status_code=409,
+            )
+
+        guardado = _informe_terminado(sesion_id)
+
+        if guardado is None:
+            return JSONResponse(
+                {"error": "Todavía no hay informe."},
+                status_code=404,
+            )
+
+        return guardado
+
     if informe is None:
-        return JSONResponse({"error": "Todavía no hay informe."}, status_code=404)
+        return JSONResponse(
+            {"error": "Todavía no hay informe."},
+            status_code=404,
+        )
+
     return informe
+
 
 
 # ==========================================

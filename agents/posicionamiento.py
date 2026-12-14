@@ -14,6 +14,8 @@ import re
 import threading
 import time
 import unicodedata
+import almacen
+import sesion
 from pathlib import Path
 
 from utils import es_valor_de_relleno
@@ -184,6 +186,10 @@ def limpiar(datos, problem_case: dict) -> dict | None:
 _cerrojo = threading.Lock()
 _actual = 0
 
+# Control de ejecuciones independiente para cada sesión PostgreSQL.
+_actual_por_sesion: dict[str, int] = {}
+
+
 
 def _borrar(ruta: Path) -> None:
     try:
@@ -220,14 +226,41 @@ def trabajar(problem_case: dict, mio: int, ruta: Path | None = None) -> dict | N
                         problem_case)
         if datos is None:
             return None
+        
         with _cerrojo:
-            if mio != _actual:
-                logger.warning("[posicionamiento] La ejecución que lo pidió ya no es la actual: no se guarda")
-                return None
-            ruta = Path(ruta or RUTA)
-            temporal = ruta.with_suffix(".tmp")
-            temporal.write_text(json.dumps(datos, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temporal, ruta)  # la web nunca lee un archivo a medias
+            if almacen.URL:
+                sesion_id = sesion.actual()
+
+                if not sesion_id:
+                    logger.warning(
+                        "[posicionamiento] Sin sesión activa: no se guarda"
+                    )
+                    return None
+
+                if _actual_por_sesion.get(sesion_id) != mio:
+                    logger.warning(
+                        "[posicionamiento] Ejecución antigua de la sesión: no se guarda"
+                    )
+                    return None
+
+                almacen.guardar_posicionamiento(sesion_id, datos)
+
+            else:
+                # Comportamiento original en modo archivos.
+                if mio != _actual:
+                    logger.warning(
+                        "[posicionamiento] La ejecución que lo pidió ya no es la actual: no se guarda"
+                    )
+                    return None
+
+                ruta = Path(ruta or RUTA)
+                temporal = ruta.with_suffix(".tmp")
+                temporal.write_text(
+                    json.dumps(datos, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(temporal, ruta)
+
         logger.info("[posicionamiento] Cuadrante listo en %.0f s: %d competidores", time.monotonic() - inicio,
                     len(datos["competidores"]))
         return datos
@@ -243,14 +276,34 @@ def lanzar(problem_case: dict, ruta: Path | None = None) -> None:
     if os.getenv("AIDM_SIN_POSICIONAMIENTO", "").strip() == "1":
         return
     try:
+
         with _cerrojo:
-            _actual += 1
-            mio = _actual
-            ruta = Path(ruta or RUTA)
-            _borrar(ruta)
+            sesion_id = sesion.actual()
+
+            if almacen.URL and sesion_id:
+                # Cada sesión controla sus propias ejecuciones.
+                _actual_por_sesion[sesion_id] = (
+                _actual_por_sesion.get(sesion_id, 0) + 1
+                )
+                mio = _actual_por_sesion[sesion_id]
+            else:
+                # Mantener el comportamiento original en modo archivos.
+                _actual += 1
+                mio = _actual
+                ruta = Path(ruta or RUTA)
+                _borrar(ruta)
+
+
+        
         if falta := faltan(problem_case):
             logger.warning("[posicionamiento] Caso sin datos (falta %s): no se llama al modelo", ", ".join(falta))
             return
-        threading.Thread(target=trabajar, args=(problem_case, mio, ruta), name="posicionamiento", daemon=True).start()
+        sesion.hilo(
+            trabajar,
+            problem_case,
+            mio,
+            ruta,
+            name="posicionamiento",
+        ).start()
     except Exception as exc:
         logger.warning("[posicionamiento] No se ha podido lanzar (%s: %s): el informe sigue", type(exc).__name__, exc)

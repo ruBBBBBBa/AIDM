@@ -497,12 +497,13 @@ def leer_cupos(dia: date) -> dict:
     }
 
 
+
 def guardar_informe_completo(
     sesion_id: str,
     html: str,
     nombre_archivo: str,
 ) -> str:
-    """Guarda un informe terminado en PostgreSQL."""
+    """Finaliza el informe en curso o crea uno terminado."""
     if not URL:
         raise RuntimeError("PostgreSQL no está configurado")
 
@@ -512,18 +513,42 @@ def guardar_informe_completo(
     with _conexion() as con:
         fila = con.execute(
             """
-            INSERT INTO informes (
-                sesion_id,
-                estado,
-                fraccion,
-                html,
-                nombre_archivo,
-                terminado
-            )
-            VALUES (%s, 'hecho', 1, %s, %s, now())
-            RETURNING id
+            SELECT id
+            FROM informes
+            WHERE sesion_id = %s
+              AND estado IN ('en_cola', 'generando')
+            ORDER BY empezado DESC, id DESC
+            LIMIT 1
+            FOR UPDATE
             """,
-            (sesion_id, html, nombre_archivo),
+            (sesion_id,),
         ).fetchone()
 
-    return str(fila[0])
+        if fila:
+            informe_id = fila[0]
+            con.execute(
+                """
+                UPDATE informes
+                SET estado = 'hecho',
+                    fraccion = 1,
+                    html = %s,
+                    nombre_archivo = %s,
+                    terminado = now()
+                WHERE id = %s
+                """,
+                (html, nombre_archivo, informe_id),
+            )
+        else:
+            informe_id = con.execute(
+                """
+                INSERT INTO informes (
+                    sesion_id, estado, fraccion,
+                    html, nombre_archivo, terminado
+                )
+                VALUES (%s, 'hecho', 1, %s, %s, now())
+                RETURNING id
+                """,
+                (sesion_id, html, nombre_archivo),
+            ).fetchone()[0]
+
+    return str(informe_id)

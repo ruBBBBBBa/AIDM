@@ -81,3 +81,33 @@ def test_migraciones_postgresql():
     }
 
     assert esperadas.issubset(tablas)
+
+
+def test_finalizar_informe_sin_duplicados():
+    import almacen
+
+    sesion_id = almacen.crear_sesion()
+
+    informe_inicial = almacen.empezar_informe(sesion_id)
+
+    informe_final = almacen.guardar_informe_completo(
+        sesion_id,
+        "<h1>Informe de prueba</h1>",
+        "informe_prueba.html",
+    )
+
+    assert informe_final == informe_inicial
+
+    guardado = almacen.ultimo_informe(sesion_id)
+
+    assert guardado["estado"] == "hecho"
+    assert guardado["fraccion"] == 1
+    assert guardado["html"] == "<h1>Informe de prueba</h1>"
+
+    with almacen._conexion() as con:
+        cantidad = con.execute(
+            "SELECT COUNT(*) FROM informes WHERE sesion_id = %s",
+            (sesion_id,),
+        ).fetchone()[0]
+
+    assert cantidad == 1
