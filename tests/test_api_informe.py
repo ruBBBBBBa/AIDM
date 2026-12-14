@@ -42,3 +42,43 @@ def test_informe_terminado_no_ejecuta_graph():
         assert respuesta.json()["filename"] == "informe_prueba.html"
 
         graph.assert_not_called()
+
+
+def test_chat_aisla_sesiones_http():
+    import api
+    import sesion
+
+    sesiones = [
+        "123e4567-e89b-42d3-a456-426614174001",
+        "123e4567-e89b-42d3-a456-426614174002",
+    ]
+
+    observadas = []
+
+    def grafo_simulado(*args, **kwargs):
+        observadas.append(sesion.actual())
+        return {
+            "assistant_response": "Respuesta de prueba",
+            "completion_reached": False,
+        }
+
+    with (
+        patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(api.almacen, "existe_sesion", return_value=True),
+        patch.object(api.almacen, "ultimo_informe", return_value=None),
+        patch.object(api, "run_graph", side_effect=grafo_simulado),
+    ):
+        for identificador in sesiones:
+            cliente = TestClient(api.app)
+            cliente.cookies.set("aidm_sesion", identificador)
+
+            respuesta = cliente.post(
+                "/api/chat",
+                json={"prompt": "Hola", "history": []},
+            )
+
+            assert respuesta.status_code == 200
+            assert respuesta.json()["reply"] == "Respuesta de prueba"
+
+    assert observadas == sesiones
+    assert sesion.actual() is None

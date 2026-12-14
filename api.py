@@ -209,14 +209,28 @@ def chat(body: ChatIn, request: Request):
 
         with _estado_lock:
                 estado.update(ocupado=True, generando_informe=False, fraccion=0.0, texto="")
+        
+        token_sesion = None
+
+        if almacen.URL:
+            token_sesion = sesion.SESION.set(sesion_id)
+
         try:
-            raw = run_graph(body.prompt, chat_history=body.history, **_extras_graph())
+            raw = run_graph(
+                body.prompt,
+                chat_history=body.history,
+                **_extras_graph(),
+            )
         except Exception as e:
             return {"error": str(e)}
         finally:
+            if token_sesion is not None:
+                sesion.SESION.reset(token_sesion)
+
             with _estado_lock:
                 estado["ocupado"] = False
                 estado["generando_informe"] = False
+
 
         res = raw if isinstance(raw, dict) else {"assistant_response": str(raw)}
         out = {
