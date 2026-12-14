@@ -41,7 +41,8 @@ import litellm
 import yaml
 from crewai import LLM
 from dotenv import load_dotenv
-
+import almacen
+import sesion
 load_dotenv(".env")
 
 MODELOS_PATH = Path("data_structures/modelos.yaml")
@@ -342,6 +343,29 @@ def _registrar(tarea: str, modelo_usado: str, mensajes, respuesta: str, uso: dic
         corte = " · cortada: ha llegado al límite de tokens" if cortada else ""
         _escribir(f"[gateway] {tarea or '¿tarea?'} · {modelo_usado}{tokens}{tiempo}{corte}")
         _sumar(modelo_usado, entrada, salida)
+
+    
+    # Persistencia de métricas en PostgreSQL.
+    # No depende de GRABAR_LLAMADAS ni del archivo JSONL.
+    sesion_id = sesion.actual()
+
+    if almacen.URL and sesion_id:
+        try:
+            almacen.registrar_llamada(
+                sesion=sesion_id,
+                informe_id=None,
+                tarea=tarea or "sin_tarea",
+                modelo=modelo_usado,
+                tokens_entrada=entrada,
+                tokens_salida=salida,
+                segundos=segundos,
+            )
+        except Exception:
+            logging.exception(
+                "No se pudo registrar la llamada en PostgreSQL"
+            )
+
+
     if os.getenv("GRABAR_LLAMADAS", "").strip().lower() not in ("1", "si", "sí", "true"):
         return
     global _archivo
