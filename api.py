@@ -162,8 +162,16 @@ def _extras_graph():
     return extras
 
 
-def _leer_informe():
-    html = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
+def _leer_informe(sesion_id: str | None = None) -> str:
+    """Recupera el HTML del informe de la sesión correspondiente."""
+    if almacen.URL:
+        if not sesion_id:
+            raise RuntimeError("No hay una sesión activa")
+
+        html = almacen.leer_html(sesion_id)
+    else:
+        html = REPORT_PATH.read_text(encoding="utf-8") if REPORT_PATH.exists() else ""
+
     return fuentes_locales(html) if html else ""
 
 
@@ -207,6 +215,7 @@ def home():
 def chat(body: ChatIn, request: Request):
     global informe
     with lock:
+        sesion_id = None
 
         if almacen.URL:
             sesion_id = obtener_sesion(request)
@@ -244,8 +253,65 @@ def chat(body: ChatIn, request: Request):
                 chat_history=body.history,
                 **_extras_graph(),
             )
+
+            res = raw if isinstance(raw, dict) else {
+                "assistant_response": str(raw)
+            }
+
+            out = {
+                "reply": res.get("assistant_response", ""),
+                "completed": bool(res.get("completion_reached")),
+            }
+
+            if out["completed"]:
+                cliente = res.get("problem_case", {}).get(
+                    "nombre_del_cliente", {}
+                ).get("value", "")
+
+                cliente = re.sub(r"[^\w-]+", "_", cliente).strip("_") or "cliente"
+
+                informe_nuevo = {
+                    "report_html": _leer_informe(sesion_id),
+                    "filename": f"informe_aidm_{cliente}_{datetime.now():%Y%m%d_%H%M}.html",
+                }
+
+                if almacen.URL:
+                    almacen.guardar_informe_completo(
+                        sesion_id,
+                        informe_nuevo["report_html"],
+                        informe_nuevo["filename"],
+                    )
+
+                informe = informe_nuevo
+
+                with _estado_lock:
+                    estado.update(completado=True, fraccion=1.0)
+
+                out.update(informe_nuevo)
+
+            return out
+
         except Exception as e:
+            if almacen.URL and sesion_id:
+                try:
+                    ultimo = almacen.ultimo_informe(sesion_id)
+
+                    if ultimo and ultimo["estado"] in (
+                        "en_cola", "generando"
+                    ):
+                        almacen.marcar_informe(
+                            sesion_id,
+                            "error",
+                            error=str(e),
+                        )
+                except Exception as error_bd:
+                    print(
+                        "[api] No se pudo registrar el error:",
+                        type(error_bd).__name__,
+                    )
+
             return {"error": str(e)}
+
         finally:
             if token_sesion is not None:
                 sesion.SESION.reset(token_sesion)
@@ -254,31 +320,6 @@ def chat(body: ChatIn, request: Request):
                 estado["ocupado"] = False
                 estado["generando_informe"] = False
 
-
-        res = raw if isinstance(raw, dict) else {"assistant_response": str(raw)}
-        out = {
-            "reply": res.get("assistant_response", ""),
-            "completed": bool(res.get("completion_reached")),
-        }
-        if out["completed"]:
-            cliente = res.get("problem_case", {}).get("nombre_del_cliente", {}).get("value", "")
-            cliente = re.sub(r"[^\w-]+", "_", cliente).strip("_") or "cliente"
-            informe = {
-                "report_html": _leer_informe(),
-                "filename": f"informe_aidm_{cliente}_{datetime.now():%Y%m%d_%H%M}.html",
-            }
-
-            if almacen.URL:
-                almacen.guardar_informe_completo(
-                    sesion_id,
-                    informe["report_html"],
-                    informe["filename"],
-                )
-
-            with _estado_lock:
-                estado.update(completado=True, fraccion=1.0)
-            out.update(informe)
-        return out
 
 
 

@@ -10,7 +10,7 @@ from agents.estimation_crew import run_estimation_crew
 from agents.proposal_crew import run_proposal_crew
 import re
 
-from utils import INFORME_GENERADO, html_del_informe, md_to_html, nota_servicios, parse_html, revisar_servicios, sin_importes
+from utils import INFORME_GENERADO, html_del_informe, md_to_html, nota_servicios, parse_html, revisar_servicios, sin_importes, guardar_html_del_informe
 
 load_dotenv(".env")
 
@@ -72,7 +72,7 @@ def _inject_into_html(
         for child in list(body.children):
             target.append(child.__copy__())
 
-    SOLUTION_REPORT_PATH.write_text(str(soup), encoding="utf-8")
+    guardar_html_del_informe(SOLUTION_REPORT_PATH, str(soup))
 
 
 def propose_solution(

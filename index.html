@@ -669,9 +669,22 @@ async function pedirCuadrante() {
   finally { pidiendoCuadrante = false; }
 }
 
-async function refreshEstado(silencioso) {
+async function refreshEstado(silencioso, crearSiFalta = false) {
   try {
-    const r = await fetch("/api/estado"); if (!r.ok) return null;
+    let r = await fetch("/api/estado", { cache: "no-store" });
+
+    if (r.status === 409 && crearSiFalta) {
+      const nueva = await fetch("/api/sesion", {
+        method: "POST"
+      });
+
+      if (!nueva.ok) return null;
+
+      r = await fetch("/api/estado", { cache: "no-store" });
+    }
+
+    if (!r.ok) return null;
+
     const e = await r.json();
    
     (e.avisos || []).forEach((a) => {
@@ -741,7 +754,15 @@ async function nuevaSesion() {
 // Al abrir o recargar la página NO se borra nada: se recupera lo que haya en el servidor.
 async function init() {
   resetPantalla();
-  const e = await refreshEstado(true);
+
+  const e = await refreshEstado(true, true);
+
+  if (!e) {
+    setConn(false);
+    addMsg("error", "No se pudo inicializar la sesión. Recarga la página para volver a intentarlo.");
+    return;
+  }
+
   await refreshCaso();
   if (e && e.ocupado) {
     setBusy(true);   // la ejecución sigue en el servidor: se espera a que acabe sin tocarla

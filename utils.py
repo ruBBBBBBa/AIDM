@@ -71,20 +71,48 @@ INFORME_GENERADO = Path("data_structures/informe_generado.html")
 logger = logging.getLogger("aidm")
 
 
+
+
 def html_del_informe(ruta: Path) -> str:
-    """Fallo 116: el HTML del informe en curso; si todavía no hay, el de la plantilla."""
-    return (ruta if ruta.exists() else PLANTILLA_INFORME).read_text(encoding="utf-8")
+    """Recupera el HTML del informe de la sesión activa."""
+    import almacen
+    import sesion
 
-#Prueba para fallback por si uno de los modelos no llega a terminar, se puede usar otro modelo de reserva con mas tokens
-'''
-~cambiado, ahora el gateway se encarga de todo esto~
+    if almacen.URL:
+        sesion_id = sesion.actual()
 
-MODEL_RULES = {
-    "groq/openai/gpt-oss-20b":  {"max_tokens": 4096, "fallback": "cloudflare/@cf/openai/gpt-oss-20b"},
-    "groq/openai/gpt-oss-120b": {"max_tokens": 6000, "fallback": "cloudflare/@cf/openai/gpt-oss-120b"},
-}
-FALLBACK_MAX_TOKENS = 6000
-'''
+        if not sesion_id:
+            raise RuntimeError("No hay una sesión activa")
+
+        html = almacen.leer_html(sesion_id)
+
+        if html:
+            return html
+
+        return PLANTILLA_INFORME.read_text(encoding="utf-8")
+
+    return (ruta if ruta.exists() else PLANTILLA_INFORME).read_text(
+        encoding="utf-8"
+    )
+
+
+def guardar_html_del_informe(ruta: Path, html: str) -> None:
+    """Guarda el HTML del informe de la sesión activa."""
+    import almacen
+    import sesion
+
+    if almacen.URL:
+        sesion_id = sesion.actual()
+
+        if not sesion_id:
+            raise RuntimeError("No hay una sesión activa")
+
+        almacen.guardar_html(sesion_id, html)
+        return
+
+    ruta.write_text(html, encoding="utf-8")
+
+
 
 def load_problem_case() -> dict[str, Any]:
     """Lee el caso de la sesión activa o el JSON local si no hay base de datos."""

@@ -503,8 +503,7 @@ def _inyectar(markdown: str) -> None:
     fragmento = parse_html(md_to_html(markdown))
     for hijo in list((fragmento.find("body") or fragmento).children):
         destino.append(hijo.__copy__())
-    REPORT_PATH.write_text(str(soup), encoding="utf-8")
-
+    utils.guardar_html_del_informe(REPORT_PATH, str(soup))
 
 def elegir_plataforma(problem_case: dict) -> dict:
     """Decide la plataforma, la escribe en el informe y la guarda en el caso como plataforma_objetivo, que leen la

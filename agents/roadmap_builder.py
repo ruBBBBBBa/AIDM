@@ -10,7 +10,9 @@ import gateway
 import progreso
 from agents import inventario
 from utils import (IDIOMA_DEL_CLIENTE, INFORME_GENERADO, PLATAFORMA_OBJETIVO, _make_agent, _normalize_text, con_nota_de_servicios, contexto_cliente, es_valor_de_relleno, html_del_informe,
-                   load_agents_config, load_problem_case, parse_html, md_to_html, sin_importes, sin_emojis)
+                   load_agents_config, load_problem_case, parse_html, md_to_html, sin_importes, sin_emojis, guardar_html_del_informe)
+
+import sesion
 
 load_dotenv(".env")
 logger = logging.getLogger("aidm")
@@ -375,7 +377,7 @@ def inject_roadmap_into_html(
     if no_aplican or ya_implantadas:
         _quitar_fases(soup, no_aplican, ya_implantadas)
 
-    REPORT_PATH.write_text(str(soup), encoding="utf-8")
+    guardar_html_del_informe(REPORT_PATH, str(soup))
     print(f"[roadmap_builder] Roadmap inyectado en {REPORT_PATH}")
 
 def resumir_solucion(propuesta_solucion: str, agents_config: dict) -> str:
@@ -684,7 +686,7 @@ def roadmap_builder(combined_response: dict, problem_case: dict | None = None,
     inicio = time.monotonic()
     with ThreadPoolExecutor(max_workers=max(1, HILOS), thread_name_prefix="roadmap") as hilos:
         # Fallo 94: el hilo de la sesión espera a las fases pintando la barra cada vez que acaba una
-        progreso.esperar([hilos.submit(ejecutar, n, tareas[n]) for n in aplican])
+        progreso.esperar([sesion.en_hilo(hilos, ejecutar, n, tareas[n]) for n in aplican])
     vacias = [TITULOS[n] for n in aplican if not salidas[n].strip()]
     print(f"\n[roadmap_builder] Roadmap: {len(aplican) - len(vacias)} de {len(aplican)} fases en "
           f"{time.monotonic() - inicio:.0f} s" + (f"; sin texto: {', '.join(vacias)}" if vacias else "") + "\n")

@@ -14,6 +14,7 @@ from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin
 import json
 import textwrap
+import sesion
 
 import litellm
 import yaml  # fallo 85: el tipo de cambio de data_structures/costes.yaml
@@ -2454,7 +2455,7 @@ def run_estimation_crew(
         progreso.avanzar(nombre[0].upper() + nombre[1:])  # fallo 94: desde el hilo solo se anota; lo pinta la sesión
 
     with ThreadPoolExecutor(max_workers=len(crews), thread_name_prefix="costes") as hilos:
-        progreso.esperar([hilos.submit(lanzar, nombre) for nombre in crews])  # fallo 94: pinta mientras espera
+        progreso.esperar([sesion.en_hilo(hilos, lanzar, nombre) for nombre in crews])  # fallo 94: pinta mientras espera
 
     # Coste del equipo: el LLM elige perfiles, nivel, horas y meses; las cuentas se hacen aquí
     equipo_pydantic = _leer_salida(team_cost_task, EquipoEstimado) if team_cost_task else None

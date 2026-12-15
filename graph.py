@@ -58,17 +58,19 @@ def plataforma_node(state: AgentState) -> AgentState:
     """Fallo 67: después del discovery se elige el hiperescalar; su nube manda en todo el informe.
     Fallo 72: lo que ha decidido sale en el chat antes de que empiecen los agentes del informe."""
         # Crear el informe cuando empieza su generación.
+        # Crear el informe y activar su generación.
     if almacen.URL:
         sesion_id = sesion.actual()
+
         if sesion_id:
             ultimo = almacen.ultimo_informe(sesion_id)
 
-            if ultimo is None or ultimo["estado"] not in (
-                "en_cola",
-                "generando",
-                "hecho",
-            ):
+            if ultimo is None or ultimo["estado"] == "error":
                 almacen.empezar_informe(sesion_id)
+                almacen.marcar_informe(sesion_id, "generando")
+
+            elif ultimo["estado"] == "en_cola":
+                almacen.marcar_informe(sesion_id, "generando")
     posicionamiento.lanzar(state.get("problem_case", {}))  # fallo 135: en paralelo con las decisiones; no se espera
     progreso.pintar_pendiente()  # fallo 94: la barra sale en 0 en cuanto empieza el informe
     gateway.escribir_cupos("Al empezar el informe")  # fallo 92: cuántas peticiones de Gemini quedan hoy
@@ -121,7 +123,7 @@ def roadmap_node(state: AgentState) -> AgentState:
 
     # Fallo 132: la llamada 1 del resumidor (las secciones de la propuesta) va en un hilo, a la vez que el roadmap
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="resumen") as hilo:
-        resumen_propuesta = hilo.submit(resumir_propuesta, state.get("problem_case"))
+        resumen_propuesta = sesion.en_hilo(hilo, resumir_propuesta, state.get("problem_case"))
         roadmap_response = roadmap_builder(problem_solution, state.get("problem_case"),
                                            fases=state.get("fases_roadmap"))  # fallo 131
         progreso.esperar([resumen_propuesta])

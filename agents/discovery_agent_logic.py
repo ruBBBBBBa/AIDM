@@ -13,6 +13,7 @@ from pydantic import ValidationError
 import decisiones
 import gateway
 import utils
+import sesion
 
 from utils import (
     FieldUpdate,
@@ -426,8 +427,14 @@ def _pedir_estado(problem_case: dict[str, Any], user_prompt: str, chat_history: 
     if len(str(user_prompt).strip()) > decisiones.LARGO_MAXIMO_RESPUESTA:  # fallo 76: el turno no lo espera
         return None
     campo, datos = por_decidir
-    return _EN_PARALELO.submit(decisiones.estado_respuesta, campo, datos.get("description", ""),
-                               _ultima_pregunta(chat_history), str(user_prompt))
+    return sesion.en_hilo(
+        _EN_PARALELO,
+        decisiones.estado_respuesta,
+        campo,
+        datos.get("description", ""),
+        _ultima_pregunta(chat_history),
+        str(user_prompt),
+    )
 
 
 def _resultado(futuro) -> tuple[str, float] | None:

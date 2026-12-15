@@ -40,7 +40,7 @@ def test_plataforma_crea_informe_sin_duplicados():
         ).fetchone()[0]
 
     assert cantidad == 1
-    assert almacen.ultimo_informe(sesion_id)["estado"] == "en_cola"
+    assert almacen.ultimo_informe(sesion_id)["estado"] == "generando"
 
 
 def test_progreso_y_avisos_independientes():

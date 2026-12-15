@@ -27,7 +27,7 @@ from agents import inventario
 from agents import roadmap_builder as rb
 from agents.discovery_agent_logic import _cifras, _leer_json
 from agents.roadmap_builder import NO, SI, YA
-from utils import _normalize_text, contexto_cliente, html_del_informe, load_agents_config, parse_html, sin_emojis
+from utils import _normalize_text, contexto_cliente, html_del_informe, load_agents_config, parse_html, sin_emojis, guardar_html_del_informe
 
 logger = logging.getLogger("aidm")
 
@@ -577,7 +577,7 @@ def completar_resumen(propuesta: dict | None, problem_solution: dict | None = No
         finally:
             progreso.avanzar("Resumen: puntos clave y fases")
         montar_resumen(soup, propuesta or {}, proyecto, solucion.get("cifras_costes") or {}, estados)
-        rb.REPORT_PATH.write_text(str(soup), encoding="utf-8")
+        guardar_html_del_informe(rb.REPORT_PATH, str(soup))
         print(f"[resumen] Pestaña Resumen montada en {rb.REPORT_PATH}")
     except Exception as exc:
         logger.error("[resumen] No se ha podido montar la pestaña Resumen (%s: %s): el informe sigue sin ella",
