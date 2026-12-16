@@ -5,12 +5,15 @@ import contextvars
 import threading
 
 SESION = contextvars.ContextVar("aidm_sesion", default=None)
-
+INFORME = contextvars.ContextVar("aidm_informe", default=None)
 
 def actual() -> str | None:
     """Devuelve el identificador de la sesión actual."""
     return SESION.get()
 
+def informe_actual() -> str | None:
+    """Devuelve el identificador del informe activo."""
+    return INFORME.get()
 
 def en_hilo(pool, funcion, *args, **kwargs):
     """Ejecuta una función en un pool conservando su sesión."""

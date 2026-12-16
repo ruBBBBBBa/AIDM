@@ -30,19 +30,19 @@ class AgentState(TypedDict):
     problem_solution: dict[str, Any]
     roadmap:str
     fases_roadmap: dict[str, Any] | None  # fallo 131: las del bloque FASES DEL ROADMAP de la estructura
-
+    informe_id: str | None
 
 def discovery_node(state: AgentState) -> AgentState:
     prompt = state.get("user_prompt", "")
     history = state.get("chat_history", [])
     assistant_response = run_agent(prompt, chat_history=history)
-    
+
     # Recargamos el JSON tras ejecutar el agente para rutear con el estado actualizado.
     problem_case = load_problem_case()
     current_status = problem_case.get("status")
     # Activar fase de solución si el status es "completed", independientemente de si ya lo era al entrar.
     completion_reached = current_status == "completed"
-    
+
     return {
         **state,
         "assistant_response": assistant_response,
@@ -57,8 +57,10 @@ _avisar = None
 def plataforma_node(state: AgentState) -> AgentState:
     """Fallo 67: después del discovery se elige el hiperescalar; su nube manda en todo el informe.
     Fallo 72: lo que ha decidido sale en el chat antes de que empiecen los agentes del informe."""
-        # Crear el informe cuando empieza su generación.
-        # Crear el informe y activar su generación.
+
+    # Crear el informe y conservar su identificador.
+    informe_id = None
+
     if almacen.URL:
         sesion_id = sesion.actual()
 
@@ -66,31 +68,68 @@ def plataforma_node(state: AgentState) -> AgentState:
             ultimo = almacen.ultimo_informe(sesion_id)
 
             if ultimo is None or ultimo["estado"] == "error":
-                almacen.empezar_informe(sesion_id)
+                informe_id = almacen.empezar_informe(sesion_id)
                 almacen.marcar_informe(sesion_id, "generando")
 
-            elif ultimo["estado"] == "en_cola":
-                almacen.marcar_informe(sesion_id, "generando")
-    posicionamiento.lanzar(state.get("problem_case", {}))  # fallo 135: en paralelo con las decisiones; no se espera
-    progreso.pintar_pendiente()  # fallo 94: la barra sale en 0 en cuanto empieza el informe
-    gateway.escribir_cupos("Al empezar el informe")  # fallo 92: cuántas peticiones de Gemini quedan hoy
-    progreso.pintar_pendiente()  # fallo 94: la barra sale en 0 en cuanto empieza el informe
-    problem_case = elegir_plataforma(state.get("problem_case", {}))
-    progreso.avanzar("Plataforma elegida")
-    mensaje = (problem_case.get(PLATAFORMA_OBJETIVO) or {}).get("mensaje")
-    if _avisar and mensaje:
+            elif ultimo["estado"] in ("en_cola", "generando"):
+                informe_id = ultimo["id"]
+
+                if ultimo["estado"] == "en_cola":
+                    almacen.marcar_informe(sesion_id, "generando")
+
+            if informe_id is not None:
+                informe_id = str(informe_id)
+
+    state = {**state, "informe_id": informe_id}
+
+    token_informe = sesion.INFORME.set(informe_id)
+
+    try:
+        posicionamiento.lanzar(state.get("problem_case", {}))
+        progreso.pintar_pendiente()
+        gateway.escribir_cupos("Al empezar el informe")
+        progreso.pintar_pendiente()
+
+        problem_case = elegir_plataforma(state.get("problem_case", {}))
+        progreso.avanzar("Plataforma elegida")
+
+        mensaje = (problem_case.get(PLATAFORMA_OBJETIVO) or {}).get("mensaje")
+
+        if _avisar and mensaje:
+            try:
+                _avisar(mensaje)
+            except Exception as exc:
+                print(f"[plataforma] No se pudo escribir el mensaje en el chat: {type(exc).__name__}: {exc}")
+
+        return {**state, "problem_case": problem_case}
+
+    finally:
+        sesion.INFORME.reset(token_informe)
+
+from functools import wraps
+
+
+def con_contexto_informe(funcion):
+    """Conserva el contexto del informe durante la ejecucion del nodo."""
+
+    @wraps(funcion)
+    def ejecutar(state: AgentState) -> AgentState:
+        token = sesion.INFORME.set(state.get("informe_id"))
+
         try:
-            _avisar(mensaje)
-        except Exception as exc:  # el mensaje es informativo: si falla, el informe sigue
-            print(f"[plataforma] No se pudo escribir el mensaje en el chat: {type(exc).__name__}: {exc}")
-    return {**state, "problem_case": problem_case}
+            return funcion(state)
+        finally:
+            sesion.INFORME.reset(token)
+
+    return ejecutar
 
 
+@con_contexto_informe
 def structure_proposal_node(state: AgentState) -> AgentState:
     print("DISCOVERY COMPLETADO\n\n\n")
     problem_case = state.get("problem_case", {})
     chat_history = state.get("chat_history", [])
-    
+
     structure_proposal = build_structure_proposal(problem_case, chat_history)
     print("STRUCTURE PROPOSAL COMPLETADO\n\n\n")
     progreso.avanzar("Estructura de la solución")  # fallo 94
@@ -104,6 +143,11 @@ def structure_proposal_node(state: AgentState) -> AgentState:
         "fases_roadmap": fases,
     }
 
+
+
+
+
+@con_contexto_informe
 def solution_building_node(state: AgentState) -> AgentState:
     problem_case = state.get("problem_case", {})
     chat_history = state.get("chat_history", [])
@@ -118,6 +162,8 @@ def solution_building_node(state: AgentState) -> AgentState:
         "problem_solution": solution_proposal,
     }
 
+
+@con_contexto_informe
 def roadmap_node(state: AgentState) -> AgentState:
     problem_solution = state.get("problem_solution")
 
@@ -150,7 +196,7 @@ def route_after_discovery(state: AgentState) -> str:
 
 def build_graph():
     builder = StateGraph(AgentState)
-    
+
     builder.add_node("discovery", discovery_node)
     builder.add_node("plataforma", plataforma_node)
     builder.add_node("structure_proposal", structure_proposal_node)
@@ -184,6 +230,7 @@ def run_graph(user_prompt: str, chat_history: list[dict[str, str]] | None = None
         "problem_case": load_problem_case(),
         "completion_reached": False,
         "roadmap": "",
+        "informe_id": None,
     }
     # Fallo 94: pintar_progreso(fraccion, texto) pinta la barra; solo se llama desde este hilo (el de la sesión)
     if pintar_progreso:

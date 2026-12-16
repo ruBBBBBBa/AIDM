@@ -83,8 +83,17 @@ def test_migraciones_postgresql():
     assert esperadas.issubset(tablas)
 
 
+@pytest.mark.skipif(
+    not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL,
+    reason="PostgreSQL de pruebas no configurado",
+)
 def test_finalizar_informe_sin_duplicados():
     import almacen
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
 
     sesion_id = almacen.crear_sesion()
 

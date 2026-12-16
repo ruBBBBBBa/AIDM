@@ -402,6 +402,7 @@ def leer_posicionamiento(sesion: str) -> dict | None:
 
 
 
+
 def registrar_llamada(
     sesion: str | None,
     informe_id: str | None,
@@ -412,6 +413,8 @@ def registrar_llamada(
     segundos: float | None = None,
     coste_eur=None,
     pedido: str | None = None,
+    tokens_cache: int | None = None,
+    tokens_cache_escritura: int | None = None,
 ) -> None:
     """Registra el consumo de una llamada a un modelo de IA."""
 
@@ -432,9 +435,11 @@ def registrar_llamada(
                 tokens_entrada,
                 tokens_salida,
                 segundos,
-                coste_eur
+                coste_eur,
+                tokens_cache,
+                tokens_cache_escritura
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 sesion,
@@ -446,8 +451,11 @@ def registrar_llamada(
                 tokens_salida,
                 segundos,
                 coste_eur,
+                tokens_cache,
+                tokens_cache_escritura,
             ),
         )
+
 
 
 def sumar_cupo(

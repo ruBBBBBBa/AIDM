@@ -170,3 +170,119 @@ def test_posicionamiento_independiente_por_sesion():
         with pos._cerrojo:
             pos._actual_por_sesion.pop(sesion_a, None)
             pos._actual_por_sesion.pop(sesion_b, None)
+
+
+def test_contexto_informe_en_grafo_completo():
+    from concurrent.futures import ThreadPoolExecutor
+
+    import almacen
+    import graph
+    import sesion
+
+    if not os.getenv("AIDM_DB_URL_TEST"):
+        pytest.skip("PostgreSQL de pruebas no configurado")
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_id = almacen.crear_sesion()
+    token = sesion.SESION.set(sesion_id)
+
+    contextos = {}
+
+    def comprobar(nombre):
+        contextos[nombre] = sesion.informe_actual()
+        assert sesion.actual() == sesion_id
+
+    def discovery(*args, **kwargs):
+        comprobar("discovery")
+        return "Requisitos completos"
+
+    def plataforma(caso):
+        comprobar("plataforma")
+        return caso
+
+    def estructura(*args, **kwargs):
+        comprobar("estructura")
+        return "Estructura simulada"
+
+    def solucion(*args, **kwargs):
+        comprobar("solucion")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sesion.en_hilo(
+                pool, comprobar, "hilo_solucion"
+            ).result()
+
+        return "Solucion simulada"
+
+    def roadmap(*args, **kwargs):
+        comprobar("roadmap")
+        return "Roadmap simulado"
+
+    def resumen(*args, **kwargs):
+        comprobar("resumen")
+        return "Resumen simulado"
+
+    try:
+        with (
+            patch.object(graph, "run_agent", side_effect=discovery),
+            patch.object(
+                graph, "load_problem_case",
+                return_value={"status": "completed"},
+            ),
+            patch.object(
+                graph.posicionamiento, "lanzar",
+                side_effect=lambda *a, **k: comprobar("posicionamiento"),
+            ),
+            patch.object(graph, "elegir_plataforma", side_effect=plataforma),
+            patch.object(graph, "build_structure_proposal", side_effect=estructura),
+            patch.object(
+                graph, "leer_fases",
+                return_value=("Estructura simulada", {}),
+            ),
+            patch.object(graph, "propose_solution", side_effect=solucion),
+            patch.object(graph, "roadmap_builder", side_effect=roadmap),
+            patch.object(graph, "resumir_propuesta", side_effect=resumen),
+            patch.object(
+                graph, "completar_resumen",
+                side_effect=lambda *a, **k: comprobar("resumen_final"),
+            ),
+            patch.object(graph.gateway, "escribir_cupos"),
+            patch.object(graph.gateway, "resumen_consumo"),
+            patch.object(graph.progreso, "pintar_pendiente"),
+            patch.object(graph.progreso, "avanzar"),
+        ):
+            resultado = graph.run_graph("Generar informe de prueba")
+
+        informe_id = str(
+            almacen.ultimo_informe(sesion_id)["id"]
+        )
+
+        assert resultado["informe_id"] == informe_id
+        assert contextos["discovery"] is None
+
+        for nombre in (
+            "plataforma",
+            "posicionamiento",
+            "estructura",
+            "solucion",
+            "hilo_solucion",
+            "roadmap",
+            "resumen",
+            "resumen_final",
+        ):
+            assert contextos[nombre] == informe_id, nombre
+
+        assert sesion.informe_actual() is None
+
+    finally:
+        sesion.SESION.reset(token)
+
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id = %s",
+                (sesion_id,),
+            )

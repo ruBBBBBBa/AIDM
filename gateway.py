@@ -333,8 +333,25 @@ def _registrar(tarea: str, modelo_usado: str, mensajes, respuesta: str, uso: dic
                error: str = "", cortada: bool = False) -> None:
     """`cortada`: la respuesta ha llegado al límite de tokens (el tope de salida o la ventana del modelo) y le falta
     el final. Un JSON cortado lo detecta su lector, pero un texto cortado llegaría al informe sin aviso."""
+
     uso = uso or {}
     entrada, salida = uso.get("prompt_tokens"), uso.get("completion_tokens")
+
+    # Metricas de lectura y escritura de cache.
+    detalles = uso.get("prompt_tokens_details") or {}
+
+    if hasattr(detalles, "model_dump"):
+        detalles = detalles.model_dump()
+
+    if not isinstance(detalles, dict):
+        detalles = {}
+
+    tokens_cache = detalles.get("cached_tokens")
+    tokens_cache_escritura = detalles.get("cache_write_tokens")
+
+    if tokens_cache_escritura is None:
+        tokens_cache_escritura = detalles.get("cache_creation_tokens")
+
     tiempo = f" · {segundos:.1f} s".replace(".", ",") if segundos is not None else ""
     if error:
         _escribir(f"[gateway] {tarea or '¿tarea?'} · {modelo_usado} falló{tiempo}: {error[:300]}")
@@ -344,22 +361,39 @@ def _registrar(tarea: str, modelo_usado: str, mensajes, respuesta: str, uso: dic
         _escribir(f"[gateway] {tarea or '¿tarea?'} · {modelo_usado}{tokens}{tiempo}{corte}")
         _sumar(modelo_usado, entrada, salida)
 
-    
+
     # Persistencia de métricas en PostgreSQL.
     # No depende de GRABAR_LLAMADAS ni del archivo JSONL.
     sesion_id = sesion.actual()
 
+
+
     if almacen.URL and sesion_id:
         try:
+            informe_id = sesion.informe_actual()
+
+            try:
+                coste_eur = _coste_llamada_eur(
+                    modelo_usado, entrada, salida
+                )
+            except Exception:
+                coste_eur = None
+                logging.exception("No se pudo calcular el coste en euros")
+
+
             almacen.registrar_llamada(
                 sesion=sesion_id,
-                informe_id=None,
+                informe_id=informe_id,
                 tarea=tarea or "sin_tarea",
                 modelo=modelo_usado,
                 tokens_entrada=entrada,
                 tokens_salida=salida,
                 segundos=segundos,
+                coste_eur=coste_eur,
+                tokens_cache=tokens_cache,
+                tokens_cache_escritura=tokens_cache_escritura,
             )
+
         except Exception:
             logging.exception(
                 "No se pudo registrar la llamada en PostgreSQL"
@@ -549,10 +583,41 @@ def _dolares(cantidad: float) -> str:
 def _por_ciento(parte: float, total: float) -> str:
     return f"{100 * parte / total:.1f} %".replace(".", ",")
 
-
 def _coste(cuenta: dict, precio: dict) -> float:
     """Con el precio en dólares por millón de tokens, de entrada y de salida."""
-    return (cuenta["entrada"] * precio.get("entrada", 0) + cuenta["salida"] * precio.get("salida", 0)) / 1_000_000
+    return (
+        cuenta["entrada"] * precio.get("entrada", 0)
+        + cuenta["salida"] * precio.get("salida", 0)
+    ) / 1_000_000
+
+def _coste_llamada_eur(modelo_usado: str, entrada, salida) -> float | None:
+    """Calcula el coste teorico de pago de una llamada en euros."""
+    import yaml
+    from pathlib import Path
+
+    modelo = modelo_usado.rpartition(" \u2192 reserva ")[2]
+    precio = (_config().get("precios") or {}).get(modelo)
+
+    if not precio or entrada is None or salida is None:
+        return None
+
+    ruta = Path(__file__).resolve().parent / "data_structures" / "costes.yaml"
+
+    config_costes = yaml.safe_load(
+        ruta.read_text(encoding="utf-8")
+    )
+
+    cambio = float(config_costes["cambio"]["usd_por_eur"])
+
+    if cambio <= 0:
+        raise ValueError("Tipo de cambio no valido")
+
+    coste_usd = _coste(
+        {"entrada": entrada, "salida": salida},
+        precio,
+    )
+
+    return coste_usd / cambio
 
 
 def resumen_consumo(reiniciar: bool = True) -> None:
@@ -858,9 +923,24 @@ def _completion_registrada(*args, **kwargs):
         _anotar_gemini(_modelo_usado(respuesta, kwargs).rpartition(" → reserva ")[2])
     texto = ""
     try:
-        uso = getattr(respuesta, "usage", None)
-        uso = {"prompt_tokens": getattr(uso, "prompt_tokens", None),
-               "completion_tokens": getattr(uso, "completion_tokens", None)} if uso else None
+        uso_original = getattr(respuesta, "usage", None)
+
+        if uso_original is None:
+            uso = None
+        elif hasattr(uso_original, "model_dump"):
+            uso = uso_original.model_dump()
+        elif isinstance(uso_original, dict):
+            uso = dict(uso_original)
+        else:
+            uso = {
+                "prompt_tokens": getattr(
+                    uso_original, "prompt_tokens", None
+                ),
+                "completion_tokens": getattr(
+                    uso_original, "completion_tokens", None
+                ),
+            }
+
         texto = respuesta.choices[0].message.content or ""
         cortada = getattr(respuesta.choices[0], "finish_reason", None) == "length"
         _registrar(tarea, _modelo_usado(respuesta, kwargs), kwargs.get("messages"), texto, uso,

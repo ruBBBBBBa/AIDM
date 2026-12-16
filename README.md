@@ -283,3 +283,122 @@ AIDM/
 | AIDM empieza preguntando por otro cliente, o genera un informe nada más escribir | `problem_case.json` es el del discovery anterior | Vacíalo con la plantilla (ver [Usar AIDM](#usar-aidm)) |
 | El informe ha terminado en la consola (`ROADMAP COMPLETADO`) pero la página no lo enseña | El navegador perdió la conexión durante la generación (portátil suspendido, VPN…) | Antes de nada, copia `data_structures/solution_builder_report.html` a otra carpeta: es el informe. No recargues la página. Si mandas un mensaje y la consola vuelve a lanzar la plataforma, la sesión se perdió: para con Ctrl+C |
 | `[decisiones] El modelo de decisión no responde` | `llama-server` no está en marcha | Arráncalo (ver `modelo_decision/README.md`) o quita `AIDM_DECISION_URL` del `.env`; AIDM sigue sin él |
+
+## Pruebas automatizadas y regresión
+
+AIDM dispone de un ejecutor automatizado de pruebas que permite
+validar el funcionamiento del sistema en modo local y PostgreSQL.
+
+### Comandos de ejecución
+
+Desde la raíz del proyecto y con el entorno virtual activado:
+
+```bash
+# Consultar las pruebas disponibles sin ejecutarlas
+python tests/ejecutar_pruebas.py todos --listar
+
+# Ejecutar las pruebas en modo local
+python tests/ejecutar_pruebas.py local
+
+# Ejecutar las pruebas de integración PostgreSQL
+python tests/ejecutar_pruebas.py postgresql
+
+# Ejecutar ambas baterías
+python tests/ejecutar_pruebas.py todos
+```
+
+### Aislamiento y seguridad
+
+- Cada archivo de pruebas se ejecuta en un proceso independiente.
+- El modo local desactiva temporalmente las conexiones PostgreSQL.
+- El modo PostgreSQL requiere la variable `AIDM_DB_URL_TEST`.
+- El ejecutor verifica que la base de datos sea `aidm_test`.
+- No se modifican las variables de entorno de la terminal ni el `.env`.
+- Los diagnósticos con llamadas reales a proveedores identificados
+  quedan excluidos de la regresión automática.
+
+### Interpretación de resultados
+
+| Estado | Descripción |
+|--------|-------------|
+| OK | Ejecución de pytest sin errores. |
+| OK_SCRIPT | Script tradicional conocido sin errores de recopilación. |
+| SIN_TESTS | Archivo no reconocido sin pruebas recopiladas. |
+| ERROR | Error durante la ejecución. |
+
+Los scripts tradicionales realizan sus comprobaciones durante
+la importación del módulo, en lugar de utilizar funciones de pytest.
+Su clasificación no equivale a una medición de cobertura.
+
+El ejecutor devuelve un código de salida distinto de cero cuando
+detecta errores o archivos desconocidos sin pruebas recopiladas.
+
+### Cobertura funcional
+
+Las pruebas incluyen:
+
+- Persistencia de sesiones, casos e informes.
+- Compatibilidad con el almacenamiento local.
+- Migraciones PostgreSQL.
+- Concurrencia y aislamiento entre usuarios.
+- Integración con LangGraph.
+- Gestión de errores y reintentos.
+- Registro de costes de modelos en euros.
+- Tokens de entrada, salida, lectura y escritura de caché.
+- Aislamiento de métricas entre informes.
+- Escrituras tardías de ejecuciones anteriores.
+- Compatibilidad de los endpoints de FastAPI.
+
+La ejecución aislada evita que las simulaciones globales de los
+scripts antiguos interfieran con otros archivos de pruebas.
+
+
+## Migraciones PostgreSQL
+
+Las migraciones se encuentran en `db/migraciones/` y permiten
+evolucionar el esquema de PostgreSQL de forma controlada.
+
+### 002 — Precisión de costes
+
+Archivo: `002_precision_coste.sql`
+
+- Modifica la columna `coste_eur` de la tabla `llamadas`.
+- Establece el tipo de dato `NUMERIC(15,10)`.
+- Permite almacenar costes estimados en euros con hasta
+  diez posiciones decimales.
+- Reduce la pérdida de precisión por redondeo en llamadas
+  de bajo coste.
+- Facilita la acumulación de costes por sesión e informe.
+
+### 003 — Tokens de caché
+
+Archivo: `003_tokens_cache.sql`
+
+Añade dos columnas a la tabla `llamadas`:
+
+| Columna | Tipo | Descripción |
+|---------|------|-------------|
+| tokens_cache | BIGINT | Tokens de lectura de caché. |
+| tokens_cache_escritura | BIGINT | Tokens de escritura de caché. |
+
+Ambas columnas admiten valores NULL para distinguir entre
+la ausencia de información y un valor explícito de cero.
+
+Los tokens de caché se registran por separado y no se suman
+nuevamente al total de tokens de entrada y salida.
+
+### Validación
+
+Las migraciones 002 y 003 han sido aplicadas y verificadas
+en las bases de datos `aidm` y `aidm_test`.
+
+Se han incorporado pruebas automatizadas para comprobar:
+
+- Precisión de costes del modelo principal y de reserva.
+- Lectura y escritura de tokens de caché.
+- Diferenciación entre valores nulos y cero.
+- Prevención de doble contabilización de caché.
+- Asociación de métricas al informe correspondiente.
+- Aislamiento de métricas durante reintentos.
+- Escrituras tardías de informes anteriores.
+- Aplicación de migraciones sin duplicidades.
