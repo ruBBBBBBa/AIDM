@@ -14,6 +14,7 @@ DIRECTORIO_TESTS = RAIZ / "tests"
 TESTS_POSTGRESQL = {
     "test_almacen.py",
     "test_api_errores_postgresql.py",
+    "test_api_metricas_postgresql.py",
     "test_gateway_postgresql.py",
     "test_graph_postgresql.py",
 }

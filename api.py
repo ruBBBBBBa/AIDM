@@ -43,6 +43,7 @@ for _flujo in (sys.stdout, sys.stderr):
 from graph import run_graph  # los módulos pesados se cargan una sola vez, al arrancar el servidor
 from utils import INFORME_GENERADO, fuentes_locales  # fallo 66: el informe sin enlaces a Google Fonts
 from agents import posicionamiento  # fallo 135
+from uuid import UUID
 
 DATA = Path("data_structures")
 REPORT_PATH = INFORME_GENERADO  # fallo 116: el informe de la ejecución, no la plantilla
@@ -486,7 +487,92 @@ def get_informe(request: Request):
 
     return informe
 
+def _metricas_json(metricas: dict) -> dict:
+    """Prepara las métricas para su devolución en JSON."""
 
+    datos = metricas.copy()
+
+    if datos.get("coste_eur") is not None:
+        datos["coste_eur"] = format(
+            datos["coste_eur"], "f"
+        )
+
+    for campo in ("tokens_cache", "tokens_cache_escritura"):
+        if datos.get(campo) is not None:
+            datos[campo] = int(datos[campo])
+
+    return datos
+
+
+@app.get("/api/metricas")
+def get_metricas(request: Request):
+    """Recupera el consumo de la sesión activa."""
+
+    if not almacen.URL:
+        return JSONResponse(
+            {"error": "Metricas no disponibles en modo archivos."},
+            status_code=501,
+        )
+
+    sesion_id = obtener_sesion(request)
+
+    if sesion_id is None:
+        return JSONResponse(
+            {"error": "No hay una sesión válida."},
+            status_code=409,
+        )
+
+    metricas = almacen.leer_metricas_sesion(sesion_id)
+
+    if metricas is None:
+        return JSONResponse(
+            {"error": "Sesión no encontrada."},
+            status_code=404,
+        )
+
+    return _metricas_json(metricas)
+
+@app.get("/api/metricas/informe/{informe_id}")
+def get_metricas_informe(
+    request: Request,
+    informe_id: UUID,
+):
+    """Recupera las métricas y modelos de un informe."""
+
+    if not almacen.URL:
+        return JSONResponse(
+            {"error": "Metricas no disponibles en modo archivos."},
+            status_code=501,
+        )
+
+    sesion_id = obtener_sesion(request)
+
+    if sesion_id is None:
+        return JSONResponse(
+            {"error": "No hay una sesión válida."},
+            status_code=409,
+        )
+
+    identificador = str(informe_id)
+
+    metricas = almacen.leer_metricas_informe_completas(
+        sesion_id, identificador
+    )
+
+    if metricas is None:
+        return JSONResponse(
+            {"error": "Informe no encontrado."},
+            status_code=404,
+        )
+
+    return {
+        "informe_id": identificador,
+        "totales": _metricas_json(metricas["totales"]),
+        "modelos": [
+            _metricas_json(modelo)
+            for modelo in metricas["modelos"]
+        ],
+    }
 
 # ==========================================
 

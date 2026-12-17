@@ -560,3 +560,198 @@ def guardar_informe_completo(
             ).fetchone()[0]
 
     return str(informe_id)
+
+def leer_metricas_informe(
+    sesion: str,
+    informe_id: str,
+) -> dict | None:
+    """Consulta las métricas registradas de un informe."""
+
+    if not URL:
+        return None
+
+    with _conexion() as con:
+        fila = con.execute(
+            """
+            SELECT
+                COUNT(l.id),
+                SUM(l.tokens_entrada),
+                SUM(l.tokens_salida),
+                SUM(l.tokens_cache),
+                SUM(l.tokens_cache_escritura),
+                SUM(l.segundos::double precision),
+                SUM(l.coste_eur),
+                COUNT(l.coste_eur)
+            FROM informes i
+            LEFT JOIN llamadas l
+                ON l.informe_id = i.id
+                AND l.sesion_id = i.sesion_id
+            WHERE i.id = %s
+              AND i.sesion_id = %s
+            GROUP BY i.id
+            """,
+            (informe_id, sesion),
+        ).fetchone()
+
+    if fila is None:
+        return None
+
+    claves = (
+        "llamadas",
+        "tokens_entrada",
+        "tokens_salida",
+        "tokens_cache",
+        "tokens_cache_escritura",
+        "segundos_acumulados",
+        "coste_eur",
+        "llamadas_con_coste",
+    )
+
+    return dict(zip(claves, fila))
+
+def leer_metricas_modelos_informe(
+    sesion: str,
+    informe_id: str,
+) -> list[dict] | None:
+    """Consulta el consumo agrupado por modelo de un informe."""
+
+    if not URL:
+        return None
+
+    with _conexion() as con:
+        filas = con.execute(
+            """
+            SELECT
+                l.modelo,
+                COUNT(l.id),
+                SUM(l.tokens_entrada),
+                SUM(l.tokens_salida),
+                SUM(l.tokens_cache),
+                SUM(l.tokens_cache_escritura),
+                SUM(l.segundos::double precision),
+                SUM(l.coste_eur),
+                COUNT(l.coste_eur)
+            FROM informes i
+            LEFT JOIN llamadas l
+                ON l.informe_id = i.id
+                AND l.sesion_id = i.sesion_id
+            WHERE i.id = %s
+              AND i.sesion_id = %s
+            GROUP BY l.modelo
+            ORDER BY l.modelo
+            """,
+            (informe_id, sesion),
+        ).fetchall()
+
+    if not filas:
+        return None
+
+    claves = (
+        "modelo",
+        "llamadas",
+        "tokens_entrada",
+        "tokens_salida",
+        "tokens_cache",
+        "tokens_cache_escritura",
+        "segundos_acumulados",
+        "coste_eur",
+        "llamadas_con_coste",
+    )
+
+    return [
+        dict(zip(claves, fila))
+        for fila in filas
+        if fila[0] is not None
+    ]
+
+def leer_metricas_sesion(sesion: str) -> dict | None:
+    """Consulta el consumo acumulado de una sesión."""
+
+    if not URL:
+        return None
+
+    with _conexion() as con:
+        fila = con.execute(
+            """
+            SELECT
+                COUNT(l.id),
+                SUM(l.tokens_entrada),
+                SUM(l.tokens_salida),
+                SUM(l.tokens_cache),
+                SUM(l.tokens_cache_escritura),
+                SUM(l.segundos::double precision),
+                SUM(l.coste_eur),
+                COUNT(l.coste_eur),
+                COUNT(DISTINCT l.informe_id),
+                COUNT(l.id) FILTER (
+                    WHERE l.informe_id IS NULL
+                )
+            FROM sesiones s
+            LEFT JOIN llamadas l
+                ON l.sesion_id = s.id
+            WHERE s.id = %s
+            GROUP BY s.id
+            """,
+            (sesion,),
+        ).fetchone()
+
+    if fila is None:
+        return None
+
+    claves = (
+        "llamadas",
+        "tokens_entrada",
+        "tokens_salida",
+        "tokens_cache",
+        "tokens_cache_escritura",
+        "segundos_acumulados",
+        "coste_eur",
+        "llamadas_con_coste",
+        "informes_con_llamadas",
+        "llamadas_sin_informe",
+    )
+
+    return dict(zip(claves, fila))
+
+def leer_metricas_informe_completas(
+    sesion: str,
+    informe_id: str,
+) -> dict | None:
+    """Recupera totales y modelos de una misma consulta."""
+
+    modelos = leer_metricas_modelos_informe(
+        sesion, informe_id
+    )
+
+    if modelos is None:
+        return None
+
+    totales = {
+        "llamadas": sum(m["llamadas"] for m in modelos),
+        "llamadas_con_coste": sum(
+            m["llamadas_con_coste"] for m in modelos
+        ),
+    }
+
+    campos = (
+        "tokens_entrada",
+        "tokens_salida",
+        "tokens_cache",
+        "tokens_cache_escritura",
+        "segundos_acumulados",
+        "coste_eur",
+    )
+
+    for campo in campos:
+        valores = [
+            m[campo]
+            for m in modelos
+            if m[campo] is not None
+        ]
+
+        totales[campo] = sum(valores) if valores else None
+
+    return {
+        "totales": totales,
+        "modelos": modelos,
+    }

@@ -120,3 +120,350 @@ def test_finalizar_informe_sin_duplicados():
         ).fetchone()[0]
 
     assert cantidad == 1
+
+@pytest.mark.skipif(
+    not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL,
+    reason="PostgreSQL de pruebas no configurado",
+)
+def test_leer_metricas_informe():
+    from decimal import Decimal
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_id = almacen.crear_sesion()
+
+    try:
+        informe_id = almacen.empezar_informe(sesion_id)
+
+        almacen.registrar_llamada(
+            sesion=sesion_id,
+            informe_id=informe_id,
+            tarea="arquitectura",
+            modelo="gemini/gemini-3.6-flash",
+            tokens_entrada=100,
+            tokens_salida=20,
+            tokens_cache=40,
+            segundos=1.5,
+            coste_eur=Decimal("0.0012345678"),
+        )
+
+        almacen.registrar_llamada(
+            sesion=sesion_id,
+            informe_id=informe_id,
+            tarea="roadmap",
+            modelo="gemini/gemini-3.6-flash",
+            tokens_entrada=50,
+            tokens_salida=10,
+            tokens_cache_escritura=5,
+            segundos=2.5,
+            coste_eur=None,
+        )
+
+        metricas = almacen.leer_metricas_informe(
+            sesion_id,
+            informe_id,
+        )
+
+        assert metricas == {
+            "llamadas": 2,
+            "tokens_entrada": 150,
+            "tokens_salida": 30,
+            "tokens_cache": 40,
+            "tokens_cache_escritura": 5,
+            "segundos_acumulados": 4.0,
+            "coste_eur": Decimal("0.0012345678"),
+            "llamadas_con_coste": 1,
+        }
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id = %s",
+                (sesion_id,),
+            )
+
+@pytest.mark.skipif(
+    not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL,
+    reason="PostgreSQL de pruebas no configurado",
+)
+def test_metricas_informe_aislamiento():
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_a = almacen.crear_sesion()
+    sesion_b = almacen.crear_sesion()
+
+    try:
+        informe_a1 = almacen.empezar_informe(sesion_a)
+        almacen.marcar_informe(sesion_a, "generando")
+
+        almacen.registrar_llamada(
+            sesion=sesion_a,
+            informe_id=informe_a1,
+            tarea="arquitectura",
+            modelo="modelo_prueba",
+            tokens_entrada=100,
+        )
+
+        almacen.marcar_informe(sesion_a, "error")
+
+        informe_a2 = almacen.empezar_informe(sesion_a)
+        informe_b = almacen.empezar_informe(sesion_b)
+
+        assert informe_a1 != informe_a2
+
+        # Un informe nuevo todavía no tiene llamadas.
+        metricas_vacias = almacen.leer_metricas_informe(
+            sesion_a, informe_a2
+        )
+
+        assert metricas_vacias["llamadas"] == 0
+        assert metricas_vacias["coste_eur"] is None
+
+        almacen.registrar_llamada(
+            sesion=sesion_a,
+            informe_id=informe_a2,
+            tarea="roadmap",
+            modelo="modelo_prueba",
+            tokens_entrada=200,
+        )
+
+        almacen.registrar_llamada(
+            sesion=sesion_b,
+            informe_id=informe_b,
+            tarea="arquitectura",
+            modelo="modelo_prueba",
+            tokens_entrada=300,
+        )
+
+        assert almacen.leer_metricas_informe(
+            sesion_a, informe_a1
+        )["tokens_entrada"] == 100
+
+        assert almacen.leer_metricas_informe(
+            sesion_a, informe_a2
+        )["tokens_entrada"] == 200
+
+        assert almacen.leer_metricas_informe(
+            sesion_b, informe_b
+        )["tokens_entrada"] == 300
+
+        # Accesos cruzados entre sesiones.
+        assert almacen.leer_metricas_informe(
+            sesion_a, informe_b
+        ) is None
+
+        assert almacen.leer_metricas_informe(
+            sesion_b, informe_a1
+        ) is None
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id IN (%s, %s)",
+                (sesion_a, sesion_b),
+            )
+
+
+@pytest.mark.skipif(
+    not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL,
+    reason="PostgreSQL de pruebas no configurado",
+)
+def test_metricas_modelos_informe():
+    from decimal import Decimal
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_id = almacen.crear_sesion()
+
+    try:
+        informe_id = almacen.empezar_informe(sesion_id)
+
+        assert almacen.leer_metricas_modelos_informe(
+            sesion_id, informe_id
+        ) == []
+
+        for modelo, entrada, salida, cache, coste in [
+            ("modelo-a", 100, 20, 40, Decimal("0.001")),
+            ("modelo-a", 200, 30, None, Decimal("0.002")),
+            ("modelo-b", 500, 100, 0, None),
+        ]:
+            almacen.registrar_llamada(
+                sesion=sesion_id,
+                informe_id=informe_id,
+                tarea="test_metricas_modelos",
+                modelo=modelo,
+                tokens_entrada=entrada,
+                tokens_salida=salida,
+                tokens_cache=cache,
+                segundos=1.5,
+                coste_eur=coste,
+            )
+
+        resultado = almacen.leer_metricas_modelos_informe(
+            sesion_id,
+            informe_id,
+        )
+
+        assert resultado == [
+            {
+                "modelo": "modelo-a",
+                "llamadas": 2,
+                "tokens_entrada": 300,
+                "tokens_salida": 50,
+                "tokens_cache": 40,
+                "tokens_cache_escritura": None,
+                "segundos_acumulados": 3.0,
+                "coste_eur": Decimal("0.003"),
+                "llamadas_con_coste": 2,
+            },
+            {
+                "modelo": "modelo-b",
+                "llamadas": 1,
+                "tokens_entrada": 500,
+                "tokens_salida": 100,
+                "tokens_cache": 0,
+                "tokens_cache_escritura": None,
+                "segundos_acumulados": 1.5,
+                "coste_eur": None,
+                "llamadas_con_coste": 0,
+            },
+        ]
+
+        assert almacen.leer_metricas_modelos_informe(
+            str(uuid.uuid4()), informe_id
+        ) is None
+
+        completas = almacen.leer_metricas_informe_completas(
+            sesion_id, informe_id
+        )
+
+        assert completas["modelos"] == resultado
+
+        assert completas["totales"] == (
+            almacen.leer_metricas_informe(
+                sesion_id, informe_id
+            )
+        )
+
+        assert completas["totales"]["llamadas"] == 3
+        assert completas["totales"]["tokens_entrada"] == 800
+        assert completas["totales"]["tokens_salida"] == 150
+        assert completas["totales"]["coste_eur"] == Decimal("0.003")
+        assert completas["totales"]["llamadas_con_coste"] == 2
+
+        assert almacen.leer_metricas_informe_completas(
+            str(uuid.uuid4()), informe_id
+        ) is None
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id = %s",
+                (sesion_id,),
+            )
+
+@pytest.mark.skipif(
+    not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL,
+    reason="PostgreSQL de pruebas no configurado",
+)
+def test_leer_metricas_sesion():
+    from decimal import Decimal
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_a = almacen.crear_sesion()
+    sesion_b = almacen.crear_sesion()
+
+    try:
+        assert almacen.leer_metricas_sesion(
+            sesion_a
+        )["llamadas"] == 0
+
+        almacen.registrar_llamada(
+            sesion=sesion_a,
+            informe_id=None,
+            tarea="discovery",
+            modelo="modelo-prueba",
+            tokens_entrada=100,
+            tokens_salida=20,
+            segundos=1.5,
+            coste_eur=Decimal("0.001"),
+        )
+
+        informe_a1 = almacen.empezar_informe(sesion_a)
+        almacen.marcar_informe(sesion_a, "generando")
+
+        almacen.registrar_llamada(
+            sesion=sesion_a,
+            informe_id=informe_a1,
+            tarea="arquitectura",
+            modelo="modelo-prueba",
+            tokens_entrada=200,
+            tokens_salida=30,
+            tokens_cache=50,
+            segundos=2.5,
+            coste_eur=Decimal("0.002"),
+        )
+
+        almacen.marcar_informe(sesion_a, "error")
+        informe_a2 = almacen.empezar_informe(sesion_a)
+
+        almacen.registrar_llamada(
+            sesion=sesion_a,
+            informe_id=informe_a2,
+            tarea="roadmap",
+            modelo="modelo-prueba",
+            tokens_entrada=300,
+            tokens_salida=50,
+            tokens_cache_escritura=10,
+            segundos=3.0,
+            coste_eur=Decimal("0.003"),
+        )
+
+        almacen.registrar_llamada(
+            sesion=sesion_b,
+            informe_id=None,
+            tarea="discovery",
+            modelo="modelo-prueba",
+            tokens_entrada=900,
+        )
+
+        assert almacen.leer_metricas_sesion(sesion_a) == {
+            "llamadas": 3,
+            "tokens_entrada": 600,
+            "tokens_salida": 100,
+            "tokens_cache": 50,
+            "tokens_cache_escritura": 10,
+            "segundos_acumulados": 7.0,
+            "coste_eur": Decimal("0.006"),
+            "llamadas_con_coste": 3,
+            "informes_con_llamadas": 2,
+            "llamadas_sin_informe": 1,
+        }
+
+        assert almacen.leer_metricas_sesion(
+            sesion_b
+        )["tokens_entrada"] == 900
+
+        assert almacen.leer_metricas_sesion(
+            str(uuid.uuid4())
+        ) is None
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id IN (%s, %s)",
+                (sesion_a, sesion_b),
+            )

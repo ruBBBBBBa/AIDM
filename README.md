@@ -402,3 +402,62 @@ Se han incorporado pruebas automatizadas para comprobar:
 - Aislamiento de métricas durante reintentos.
 - Escrituras tardías de informes anteriores.
 - Aplicación de migraciones sin duplicidades.
+
+## API de métricas de consumo
+
+AIDM permite consultar el consumo registrado en PostgreSQL
+por sesión, informe y modelo.
+
+### Endpoints
+
+| Método | Endpoint | Descripción |
+|--------|----------|-------------|
+| GET | `/api/metricas` | Consumo acumulado de la sesión activa. |
+| GET | `/api/metricas/informe/{informe_id}` | Totales y desglose por modelo de un informe. |
+
+### Métricas disponibles
+
+- Número de llamadas registradas.
+- Tokens de entrada y salida.
+- Tokens de lectura y escritura de caché.
+- Tiempo acumulado de las llamadas.
+- Coste conocido en euros.
+- Número de llamadas con coste registrado.
+- Informes con llamadas y llamadas sin informe, en la consulta
+  acumulada por sesión.
+
+### Criterios de contabilización
+
+- El coste en euros se devuelve como cadena decimal en JSON
+  para conservar su precisión.
+- Los valores desconocidos se mantienen como null.
+- Los importes acumulados corresponden a los costes conocidos.
+- Los tokens de caché se presentan por separado para evitar
+  su doble contabilización.
+- El tiempo acumulado de las llamadas no equivale al tiempo
+  real de generación cuando existen ejecuciones paralelas.
+- Los totales y el desglose por modelo de un informe se
+  calculan a partir de una misma consulta de métricas.
+
+### Seguridad y respuestas HTTP
+
+Los endpoints utilizan la cookie de sesión existente.
+Cada usuario únicamente puede consultar los datos asociados
+a su sesión.
+
+| Código | Significado |
+|--------|-------------|
+| 200 | Consulta realizada correctamente. |
+| 404 | Informe no encontrado o acceso desde otra sesión. |
+| 409 | Sesión inexistente o inválida. |
+| 422 | Identificador de informe con formato incorrecto. |
+| 501 | Métricas persistentes no disponibles en modo archivos. |
+
+### Pruebas automatizadas
+
+Las consultas de almacenamiento se validan en `test_almacen.py`.
+Los endpoints se validan en `test_api_metricas_postgresql.py`.
+
+Ambos archivos están incluidos en el ejecutor automático:
+
+`python tests/ejecutar_pruebas.py postgresql`
