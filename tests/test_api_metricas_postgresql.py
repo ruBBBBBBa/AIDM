@@ -83,6 +83,8 @@ def test_api_metricas_sesion(clientes_metricas):
         "tokens_cache": 40,
         "tokens_cache_escritura": 5,
         "segundos_acumulados": 1.5,
+        "segundos_espera_acumulados": None,
+        "llamadas_con_espera_medida": 0,
         "coste_eur": "0.0012345678",
         "llamadas_con_coste": 1,
         "informes_con_llamadas": 0,
@@ -138,6 +140,8 @@ def test_api_metricas_informe(clientes_metricas):
     assert datos["totales"]["tokens_entrada"] == 300
     assert datos["totales"]["tokens_salida"] == 70
     assert datos["totales"]["segundos_acumulados"] == 4.0
+    assert datos["totales"]["segundos_espera_acumulados"] is None
+    assert datos["totales"]["llamadas_con_espera_medida"] == 0
     assert datos["totales"]["coste_eur"] == "0.0012345678"
     assert datos["totales"]["llamadas_con_coste"] == 1
 
@@ -265,3 +269,52 @@ def test_api_metricas_modo_archivos(monkeypatch):
 
     finally:
         cliente.close()
+
+def test_api_metricas_segundos_espera(clientes_metricas):
+    import almacen
+
+    cliente, sesion_id = clientes_metricas()
+    informe_id = almacen.empezar_informe(sesion_id)
+
+    for modelo, espera, informe in [
+        ("modelo-a", 0.0, informe_id),
+        ("modelo-b", 1.25, informe_id),
+        ("modelo-c", None, informe_id),
+        ("modelo-b", 0.5, None),
+    ]:
+        almacen.registrar_llamada(
+            sesion=sesion_id,
+            informe_id=informe,
+            tarea="test_api_espera",
+            modelo=modelo,
+            segundos=2.0,
+            segundos_espera=espera,
+        )
+
+    respuesta = cliente.get("/api/metricas")
+    assert respuesta.status_code == 200
+
+    datos = respuesta.json()
+
+    assert datos["segundos_espera_acumulados"] == 1.75
+    assert datos["llamadas_con_espera_medida"] == 3
+
+    respuesta = cliente.get(
+        f"/api/metricas/informe/{informe_id}"
+    )
+    assert respuesta.status_code == 200
+
+    datos = respuesta.json()
+    totales = datos["totales"]
+
+    assert totales["segundos_espera_acumulados"] == 1.25
+    assert totales["llamadas_con_espera_medida"] == 2
+
+    modelos = {
+        m["modelo"]: m for m in datos["modelos"]
+    }
+
+    assert modelos["modelo-a"]["segundos_espera_acumulados"] == 0.0
+    assert modelos["modelo-b"]["segundos_espera_acumulados"] == 1.25
+    assert modelos["modelo-c"]["segundos_espera_acumulados"] is None
+    assert modelos["modelo-c"]["llamadas_con_espera_medida"] == 0

@@ -174,6 +174,8 @@ def test_leer_metricas_informe():
             "tokens_cache": 40,
             "tokens_cache_escritura": 5,
             "segundos_acumulados": 4.0,
+            "segundos_espera_acumulados": None,
+            "llamadas_con_espera_medida": 0,
             "coste_eur": Decimal("0.0012345678"),
             "llamadas_con_coste": 1,
         }
@@ -322,6 +324,8 @@ def test_metricas_modelos_informe():
                 "tokens_cache": 40,
                 "tokens_cache_escritura": None,
                 "segundos_acumulados": 3.0,
+                "segundos_espera_acumulados": None,
+                "llamadas_con_espera_medida": 0,
                 "coste_eur": Decimal("0.003"),
                 "llamadas_con_coste": 2,
             },
@@ -333,6 +337,8 @@ def test_metricas_modelos_informe():
                 "tokens_cache": 0,
                 "tokens_cache_escritura": None,
                 "segundos_acumulados": 1.5,
+                "segundos_espera_acumulados": None,
+                "llamadas_con_espera_medida": 0,
                 "coste_eur": None,
                 "llamadas_con_coste": 0,
             },
@@ -447,6 +453,8 @@ def test_leer_metricas_sesion():
             "tokens_cache": 50,
             "tokens_cache_escritura": 10,
             "segundos_acumulados": 7.0,
+            "segundos_espera_acumulados": None,
+            "llamadas_con_espera_medida": 0,
             "coste_eur": Decimal("0.006"),
             "llamadas_con_coste": 3,
             "informes_con_llamadas": 2,
@@ -466,4 +474,110 @@ def test_leer_metricas_sesion():
             con.execute(
                 "DELETE FROM sesiones WHERE id IN (%s, %s)",
                 (sesion_a, sesion_b),
+            )
+
+def test_registrar_llamada_segundos_espera():
+    if not os.getenv("AIDM_DB_URL_TEST"):
+        pytest.skip("PostgreSQL de pruebas no configurado")
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_id = almacen.crear_sesion()
+
+    try:
+        for espera in (None, 0.0, 1.25):
+            almacen.registrar_llamada(
+                sesion=sesion_id,
+                informe_id=None,
+                tarea="test_segundos_espera",
+                modelo="modelo-prueba",
+                segundos=2.0,
+                segundos_espera=espera,
+            )
+
+        with almacen._conexion() as con:
+            filas = con.execute(
+                """
+                SELECT segundos_espera
+                FROM llamadas
+                WHERE sesion_id = %s
+                ORDER BY id
+                """,
+                (sesion_id,),
+            ).fetchall()
+
+        assert filas == [(None,), (0.0,), (1.25,)]
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id = %s",
+                (sesion_id,),
+            )
+
+def test_metricas_segundos_espera():
+    if not os.getenv("AIDM_DB_URL_TEST"):
+        pytest.skip("PostgreSQL de pruebas no configurado")
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_id = almacen.crear_sesion()
+
+    try:
+        informe_id = almacen.empezar_informe(sesion_id)
+
+        for modelo, espera, informe in [
+            ("modelo-a", None, informe_id),
+            ("modelo-a", 0.0, informe_id),
+            ("modelo-b", 1.25, informe_id),
+            ("modelo-b", 0.5, None),
+        ]:
+            almacen.registrar_llamada(
+                sesion=sesion_id,
+                informe_id=informe,
+                tarea="test_metricas_espera",
+                modelo=modelo,
+                segundos=2.0,
+                segundos_espera=espera,
+            )
+
+        informe = almacen.leer_metricas_informe(
+            sesion_id, informe_id
+        )
+
+        assert informe["segundos_espera_acumulados"] == 1.25
+        assert informe["llamadas_con_espera_medida"] == 2
+
+        completas = almacen.leer_metricas_informe_completas(
+            sesion_id, informe_id
+        )
+
+        assert completas["totales"] == informe
+
+        modelos = {
+            m["modelo"]: m for m in completas["modelos"]
+        }
+
+        assert modelos["modelo-a"]["segundos_espera_acumulados"] == 0.0
+        assert modelos["modelo-a"]["llamadas_con_espera_medida"] == 1
+
+        assert modelos["modelo-b"]["segundos_espera_acumulados"] == 1.25
+        assert modelos["modelo-b"]["llamadas_con_espera_medida"] == 1
+
+        sesion = almacen.leer_metricas_sesion(sesion_id)
+
+        assert sesion["segundos_espera_acumulados"] == 1.75
+        assert sesion["llamadas_con_espera_medida"] == 3
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id = %s",
+                (sesion_id,),
             )

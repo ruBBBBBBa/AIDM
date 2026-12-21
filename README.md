@@ -461,3 +461,27 @@ Los endpoints se validan en `test_api_metricas_postgresql.py`.
 Ambos archivos están incluidos en el ejecutor automático:
 
 `python tests/ejecutar_pruebas.py postgresql`
+
+### Tiempo de espera del limitador de peticiones
+
+La migración `004_segundos_espera.sql` añade a la tabla
+`llamadas` el campo nullable `segundos_espera`.
+
+El gateway mide el tiempo efectivo de espera del limitador
+en llamadas síncronas y asíncronas, acumulando las esperas
+de los modelos de reserva y aislándolas por llamada.
+
+Los endpoints de métricas incluyen:
+
+- `segundos_espera_acumulados`: suma de las esperas medidas.
+- `llamadas_con_espera_medida`: número de llamadas con medición.
+
+Una espera de cero indica una llamada medida que no ha
+necesitado esperar. NULL indica ausencia de medición o una
+medición potencialmente incompleta.
+
+Los tiempos acumulados de llamadas paralelas no equivalen
+al tiempo real de generación del informe.
+
+La instrumentación no modifica los límites de peticiones,
+la selección de modelos ni la política de reintentos.

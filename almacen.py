@@ -415,12 +415,11 @@ def registrar_llamada(
     pedido: str | None = None,
     tokens_cache: int | None = None,
     tokens_cache_escritura: int | None = None,
+    segundos_espera: float | None = None,
 ) -> None:
     """Registra el consumo de una llamada a un modelo de IA."""
 
     if not URL:
-        # En modo archivos, el gateway mantiene
-        # su registro actual de métricas.
         return
 
     with _conexion() as con:
@@ -437,9 +436,11 @@ def registrar_llamada(
                 segundos,
                 coste_eur,
                 tokens_cache,
-                tokens_cache_escritura
+                tokens_cache_escritura,
+                segundos_espera
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s)
             """,
             (
                 sesion,
@@ -453,9 +454,9 @@ def registrar_llamada(
                 coste_eur,
                 tokens_cache,
                 tokens_cache_escritura,
+                segundos_espera,
             ),
         )
-
 
 
 def sumar_cupo(
@@ -580,6 +581,8 @@ def leer_metricas_informe(
                 SUM(l.tokens_cache),
                 SUM(l.tokens_cache_escritura),
                 SUM(l.segundos::double precision),
+                SUM(l.segundos_espera),
+                COUNT(l.segundos_espera),
                 SUM(l.coste_eur),
                 COUNT(l.coste_eur)
             FROM informes i
@@ -603,6 +606,8 @@ def leer_metricas_informe(
         "tokens_cache",
         "tokens_cache_escritura",
         "segundos_acumulados",
+        "segundos_espera_acumulados",
+        "llamadas_con_espera_medida",
         "coste_eur",
         "llamadas_con_coste",
     )
@@ -629,6 +634,8 @@ def leer_metricas_modelos_informe(
                 SUM(l.tokens_cache),
                 SUM(l.tokens_cache_escritura),
                 SUM(l.segundos::double precision),
+                SUM(l.segundos_espera),
+                COUNT(l.segundos_espera),
                 SUM(l.coste_eur),
                 COUNT(l.coste_eur)
             FROM informes i
@@ -654,6 +661,8 @@ def leer_metricas_modelos_informe(
         "tokens_cache",
         "tokens_cache_escritura",
         "segundos_acumulados",
+        "segundos_espera_acumulados",
+        "llamadas_con_espera_medida",
         "coste_eur",
         "llamadas_con_coste",
     )
@@ -680,6 +689,8 @@ def leer_metricas_sesion(sesion: str) -> dict | None:
                 SUM(l.tokens_cache),
                 SUM(l.tokens_cache_escritura),
                 SUM(l.segundos::double precision),
+                SUM(l.segundos_espera),
+                COUNT(l.segundos_espera),
                 SUM(l.coste_eur),
                 COUNT(l.coste_eur),
                 COUNT(DISTINCT l.informe_id),
@@ -705,6 +716,8 @@ def leer_metricas_sesion(sesion: str) -> dict | None:
         "tokens_cache",
         "tokens_cache_escritura",
         "segundos_acumulados",
+        "segundos_espera_acumulados",
+        "llamadas_con_espera_medida",
         "coste_eur",
         "llamadas_con_coste",
         "informes_con_llamadas",
@@ -731,6 +744,9 @@ def leer_metricas_informe_completas(
         "llamadas_con_coste": sum(
             m["llamadas_con_coste"] for m in modelos
         ),
+        "llamadas_con_espera_medida": sum(
+            m["llamadas_con_espera_medida"] for m in modelos
+        ),
     }
 
     campos = (
@@ -739,6 +755,7 @@ def leer_metricas_informe_completas(
         "tokens_cache",
         "tokens_cache_escritura",
         "segundos_acumulados",
+        "segundos_espera_acumulados",
         "coste_eur",
     )
 

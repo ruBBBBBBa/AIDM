@@ -329,8 +329,17 @@ def _miles(n) -> str:
     return f"{int(n or 0):,}".replace(",", ".")
 
 
-def _registrar(tarea: str, modelo_usado: str, mensajes, respuesta: str, uso: dict | None, segundos: float | None,
-               error: str = "", cortada: bool = False) -> None:
+def _registrar(
+    tarea: str,
+    modelo_usado: str,
+    mensajes,
+    respuesta: str,
+    uso: dict | None,
+    segundos: float | None,
+    error: str = "",
+    cortada: bool = False,
+    segundos_espera: float | None = None,
+) -> None:
     """`cortada`: la respuesta ha llegado al límite de tokens (el tope de salida o la ventana del modelo) y le falta
     el final. Un JSON cortado lo detecta su lector, pero un texto cortado llegaría al informe sin aviso."""
 
@@ -392,6 +401,7 @@ def _registrar(tarea: str, modelo_usado: str, mensajes, respuesta: str, uso: dic
                 coste_eur=coste_eur,
                 tokens_cache=tokens_cache,
                 tokens_cache_escritura=tokens_cache_escritura,
+                segundos_espera=segundos_espera,
             )
 
         except Exception:
@@ -789,12 +799,34 @@ def _esperar_turno(kwargs: dict) -> float:
                   "peticiones por minuto")
     return espera
 
+# Medicion de esperas independiente por llamada al modelo.
+_esperas_llamada: contextvars.ContextVar[list[float] | None] = (
+    contextvars.ContextVar(
+        "aidm_esperas_llamada",
+        default=None,
+    )
+)
+
+
+def _anotar_espera(segundos: float) -> None:
+    """Acumula el tiempo de espera de la llamada activa."""
+    esperas = _esperas_llamada.get()
+
+    if esperas is not None:
+        esperas.append(segundos)
 
 async def _acompletion_con_turno(*args, **kwargs):
     """Fallo 96: cada modelo de la lista de reservas va por litellm.acompletion: aquí espera su turno si hace falta."""
     espera = _esperar_turno(kwargs)
     if espera > 0:
-        await asyncio.sleep(espera)
+        inicio_espera = time.monotonic()
+
+        try:
+            await asyncio.sleep(espera)
+        finally:
+            _anotar_espera(
+                time.monotonic() - inicio_espera
+            )
     return await _acompletion_con_turno.original(*args, **kwargs)
 
 
@@ -869,7 +901,14 @@ def _llamar(original, args, kwargs):
         return en_el_loop(_acompletion_con_turno.original, *args, **kwargs)
     espera = _esperar_turno(kwargs)  # fallo 96: sin reservas, la llamada va directa al modelo
     if espera > 0:
-        time.sleep(espera)
+        inicio_espera = time.monotonic()
+
+        try:
+            time.sleep(espera)
+        finally:
+            _anotar_espera(
+                time.monotonic() - inicio_espera
+            )
     if not reintentos:
         return original(*args, **kwargs)
     try:
@@ -904,21 +943,44 @@ def _completion_registrada(*args, **kwargs):
         return original(*args, **kwargs)
     kwargs = _sin_saltados(kwargs)  # fallo 95: los modelos fuera del plan no se llaman
     inicio = time.monotonic()
+    esperas = []
+    token_esperas = _esperas_llamada.set(esperas)
+
     try:
         respuesta = _llamar(original, args, kwargs)
     except Exception as exc:
-        if fuera_del_plan(exc):  # fallo 95: sin reservas que respondan
+        if fuera_del_plan(exc):
             _saltar(kwargs.get("model"), exc)
+
         try:
-            # Fallo 148: el texto del error del proveedor solo con AIDM_LOG_CONTENIDO=1; si no, tipo y código
-            _registrar(tarea, str(kwargs.get("model", "")), kwargs.get("messages"), "", None,
-                       time.monotonic() - inicio,
-                       f"{type(exc).__name__}: {exc}" if contenido_activo() else motivo_de_error(exc))
-            if sin_cupo_diario(exc):  # fallo 92: Gemini sin cupo del día y sin reservas que respondan
-                _anotar_gemini(str(kwargs.get("model", "")), agotado=True)
+            _registrar(
+                tarea,
+                str(kwargs.get("model", "")),
+                kwargs.get("messages"),
+                "",
+                None,
+                time.monotonic() - inicio,
+                f"{type(exc).__name__}: {exc}"
+                if contenido_activo()
+                else motivo_de_error(exc),
+                segundos_espera=(
+                    None if isinstance(exc, TimeoutError)
+                    else sum(esperas, 0.0)
+                ),
+            )
+
+            if sin_cupo_diario(exc):
+                _anotar_gemini(
+                    str(kwargs.get("model", "")),
+                    agotado=True,
+                )
         except Exception:
-            pass  # el registro nunca puede romper la llamada
+            pass
+
         raise
+    finally:
+        _esperas_llamada.reset(token_esperas)
+
     if "mock_response" not in kwargs:  # fallo 92: una petición más del cupo de Gemini (las de los tests no cuentan)
         _anotar_gemini(_modelo_usado(respuesta, kwargs).rpartition(" → reserva ")[2])
     texto = ""
@@ -943,8 +1005,16 @@ def _completion_registrada(*args, **kwargs):
 
         texto = respuesta.choices[0].message.content or ""
         cortada = getattr(respuesta.choices[0], "finish_reason", None) == "length"
-        _registrar(tarea, _modelo_usado(respuesta, kwargs), kwargs.get("messages"), texto, uso,
-                   time.monotonic() - inicio, cortada=cortada)
+        _registrar(
+            tarea,
+            _modelo_usado(respuesta, kwargs),
+            kwargs.get("messages"),
+            texto,
+            uso,
+            time.monotonic() - inicio,
+            cortada=cortada,
+            segundos_espera=sum(esperas, 0.0),
+        )
     except Exception:
         pass  # una respuesta en streaming, por ejemplo: se devuelve igual, sin registrar
     # Fallo 82: una respuesta degenerada no llega al informe. Se pide a la siguiente reserva (con sus reglas y las que
