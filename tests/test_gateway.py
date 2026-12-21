@@ -350,16 +350,33 @@ assert json.loads(gateway.CUPOS_PATH.read_text(encoding="utf-8"))["modelos"][fla
 
 # Las respuestas de verdad de Gemini cuentan (la que responde, aunque sea una reserva); las simuladas, no
 gateway.CUPOS_PATH = Path(tempfile.mkdtemp()) / "cupos_gemini.json"
-original, gateway._completion_registrada.original = gateway._completion_registrada.original, completion_degenerada
+
+original = gateway._completion_registrada.original
+original_a = gateway._acompletion_con_turno.original
+
+gateway._completion_registrada.original = completion_degenerada
+gateway._acompletion_con_turno.original = acompletion_degenerada
+
 try:
     textos = {tecnico[0]: parrafo * 10}
+
     with contextlib.redirect_stdout(io.StringIO()):
-        litellm.completion(model=str(bi), **gateway.parametros(bi), messages=[])
-        litellm.completion(model=str(bi), **gateway.parametros(bi), messages=[], mock_response="simulada")
+        litellm.completion(
+            model=str(bi),
+            **gateway.parametros(bi),
+            messages=[],
+        )
+        litellm.completion(
+            model=str(bi),
+            **gateway.parametros(bi),
+            messages=[],
+            mock_response="simulada",
+        )
 finally:
     gateway._completion_registrada.original = original
-assert {m: n for m, n, _, _ in gateway.cupos_gemini()}[flash] == 1
+    gateway._acompletion_con_turno.original = original_a
 
+assert {m: n for m, n, _, _ in gateway.cupos_gemini()}[flash] == 1
 # Un «sin cupo» del día en la lista de reservas (lo escribe LiteLLM) o sin reservas (la excepción) lo deja agotado.
 # Fallo 92 (16 nov): el de por minuto, no (el 14 nov dejó Gemini «agotado» con 15 de 20). Los textos son los de Google
 DIARIO = ('litellm.RateLimitError: geminiException - {"error": {"code": 429, "message": "You exceeded your current quota'
