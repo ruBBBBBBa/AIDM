@@ -113,6 +113,9 @@ precios:
   cloudflare/@cf/qwen/qwen2.5-coder-32b-instruct: {como: "Qwen2.5 Coder 32B de pago en Cloudflare", entrada: 0.66, salida: 1.00}
   sambanova/gpt-oss-120b: {como: "gpt-oss-120b en Bedrock", entrada: 0.15, salida: 0.60}
   sambanova/gemma-4-31B-it: {como: "Gemma 3 27B en Bedrock", entrada: 0.24, salida: 0.39}
+  # Tarifas de Cloudflare consultadas el 21 dic 2026.
+  cloudflare/@cf/mistralai/mistral-small-3.1-24b-instruct: {como: "Mistral Small 3.1 24B de pago en Cloudflare", entrada: 0.351, salida: 0.555}
+  cloudflare/@cf/meta/llama-4-scout-17b-16e-instruct: {como: "Llama 4 Scout de pago en Cloudflare", entrada: 0.27, salida: 0.85}
 
 # Lo que costarían todos los tokens de la ejecución con un solo modelo de pago, para comparar.
 candidatos:

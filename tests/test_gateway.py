@@ -72,6 +72,17 @@ assert all(perfil in PERFILES for perfil in TAREAS.values()), "una tarea apunta 
 assert config["por_defecto"] in PERFILES
 for perfil, lista in PERFILES.items():
     assert lista and all(m.startswith(PROVEEDORES) for m in lista), (perfil, lista)
+modelos_configurados = {
+    modelo
+    for lista in PERFILES.values()
+    for modelo in lista
+}
+
+modelos_sin_precio = modelos_configurados - set(config["precios"])
+
+assert not modelos_sin_precio, (
+    f"Modelos sin tarifa: {sorted(modelos_sin_precio)}"
+)
 print(f"OK 1: las {len(TAREAS)} tareas tienen perfil, y los {len(PERFILES)} perfiles usan los seis proveedores")
 
 # 2) modelo(): el primero del perfil, con las demás como reservas; MODELO_<TAREA> va delante; sin tarea, el perfil

@@ -110,6 +110,14 @@ def test_gateway_dos_sesiones_simultaneas():
             " \u2192 reserva cloudflare/@cf/openai/gpt-oss-120b",
             "0.0407166124",
         ),
+        (
+            "cloudflare/@cf/mistralai/mistral-small-3.1-24b-instruct",
+            "0.0568675353",
+        ),
+        (
+            "cloudflare/@cf/meta/llama-4-scout-17b-16e-instruct",
+            "0.0628845458",
+        ),
     ],
 )
 def test_gateway_coste_euros(modelo, coste_esperado):
