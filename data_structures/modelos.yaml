@@ -32,6 +32,7 @@ perfiles:
     - groq/openai/gpt-oss-120b
   contexto_largo:   # leer mucho y resumirlo (el resumen de la propuesta)
     - gemini/gemini-3.5-flash-lite
+    - gemini/gemini-3.6-flash              # reserva intermedia si Flash-Lite no está disponible
     - cloudflare/@cf/openai/gpt-oss-120b   # fallo 98: en lugar de mistral-small-latest (429); ventana de 128K
     - groq/openai/gpt-oss-120b
   posicionamiento:  # fallo 135: el cuadrante de la pantalla de espera, sin Gemini (su cupo es para el informe)
