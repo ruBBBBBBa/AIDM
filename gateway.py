@@ -44,6 +44,7 @@ from dotenv import load_dotenv
 import almacen
 import sesion
 load_dotenv(".env")
+from zoneinfo import ZoneInfo
 
 MODELOS_PATH = Path("data_structures/modelos.yaml")
 GRABACIONES = Path("pruebas_modelos/grabaciones")
@@ -195,7 +196,7 @@ def sin_reintentar(modelo, error, ahora: float | None = None) -> bool:
 
 
 def _fuera_de_juego() -> set[str]:
-    """Fallo 95: los modelos fuera del plan. Fallo 99: y los de Gemini con el cupo del día agotado, hasta las 09:00. El
+    """Fallo 95: los modelos fuera del plan. Fallo 99: y los de Gemini con el cupo del día agotado, hasta las 00:00 PT. El
     16 nov, con gemini-3.6-flash agotado, cada llamada lo seguía probando primero y el limitador del 96 hacía esperar
     hasta 90 s a las fases del roadmap por un hueco de ese modelo."""
     try:
@@ -217,8 +218,7 @@ def _avisar_agotado(modelo: str) -> None:
             return
         _avisados_agotados.add(modelo)
     _, reinicio = _cupo_gemini()
-    _escribir(f"[gateway] {modelo} ha agotado el cupo del día: se salta hasta las {reinicio}, sin esperar turno")
-
+    _escribir(f"[gateway] {modelo} ha agotado el cupo del día: se salta hasta las {reinicio} PT, sin esperar turno")
 
 def _sin_saltados(kwargs: dict) -> dict:
     """Fallo 95: la llamada sin los modelos saltados; si el primero lo está, va la primera reserva que no lo esté, con
@@ -446,18 +446,48 @@ def sin_cupo_diario(error) -> bool:
     return bool(_SIN_CUPO.search(texto) and _CUPO_DIARIO.search(texto))
 
 
+ZONA_CUPO_GEMINI = ZoneInfo("America/Los_Angeles")
+
+
 def _cupo_gemini(config: dict | None = None) -> tuple[int, str]:
-    cupo = ((config if config is not None else _config()).get("cupos") or {}).get("gemini") or {}
-    return int(cupo.get("peticiones_dia") or 0), str(cupo.get("reinicio") or "09:00")
+    cupo = (
+        (config if config is not None else _config())
+        .get("cupos") or {}
+    ).get("gemini") or {}
+
+    return (
+        int(cupo.get("peticiones_dia") or 0),
+        str(cupo.get("reinicio") or "00:00"),
+    )
 
 
-def _dia_de_cupo(reinicio: str, ahora: datetime | None = None) -> str:
-    """El día del cupo: el de hoy desde la hora de reinicio; antes, el de ayer (a las 08:59 aún cuenta el de ayer)."""
-    ahora = ahora or datetime.now()
+def _dia_de_cupo(
+    reinicio: str,
+    ahora: datetime | None = None,
+) -> str:
+    """Calcula el día del cupo según la hora del Pacífico."""
+
+    if ahora is None:
+        ahora = datetime.now(ZONA_CUPO_GEMINI)
+    elif ahora.tzinfo is None:
+        ahora = ahora.replace(tzinfo=ZONA_CUPO_GEMINI)
+    else:
+        ahora = ahora.astimezone(ZONA_CUPO_GEMINI)
+
     hora, _, minuto = reinicio.partition(":")
-    corte = ahora.replace(hour=int(hora), minute=int(minuto or 0), second=0, microsecond=0)
-    return (ahora.date() if ahora >= corte else ahora.date() - timedelta(days=1)).isoformat()
 
+    corte = ahora.replace(
+        hour=int(hora),
+        minute=int(minuto or 0),
+        second=0,
+        microsecond=0,
+    )
+
+    dia = ahora.date() if ahora >= corte else (
+        ahora.date() - timedelta(days=1)
+    )
+
+    return dia.isoformat()
 
 def _leer_cupos(reinicio: str, ahora: datetime | None = None) -> dict:
     """Los contadores del día de cupo; si el archivo es de otro día (o no está o no se lee), empiezan de cero."""
@@ -506,7 +536,7 @@ def cupos_gemini(config: dict | None = None, ahora: datetime | None = None) -> l
 
 def _texto_cupo(peticiones: int, limite: int, agotado: bool, reinicio: str) -> str:
     if agotado or peticiones >= limite:
-        return f"agotado hasta las {reinicio} ({peticiones} de {limite} peticiones hoy)"
+        return f"agotado hasta las {reinicio} PT ({peticiones} de {limite} peticiones hoy)"
     return f"quedan {limite - peticiones} de {limite} peticiones hoy"
 
 
@@ -525,7 +555,7 @@ def escribir_cupos(momento: str = "Al empezar el informe") -> None:
     except Exception:
         return
     if partes:
-        _escribir(f"[gateway] {momento}, cupo de Gemini (vuelve a empezar a las {reinicio}): " + "; ".join(partes))
+        _escribir(f"[gateway] {momento}, cupo de Gemini (vuelve a empezar a las {reinicio} PT): " + "; ".join(partes))
     for modelo, quedan in cortos if por_ejecucion else []:
         _escribir(f"[gateway] Ojo: a {modelo} le quedan {quedan} peticiones hoy y una ejecución gasta unas "
                   f"{por_ejecucion}: el resto de sus llamadas irán a sus reservas (más lentas o de menos calidad)")

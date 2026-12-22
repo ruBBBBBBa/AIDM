@@ -33,10 +33,10 @@ from crewai.events import crewai_event_bus
 
 import gateway
 from datetime import datetime as _datetime
-
+from datetime import datetime, timezone
 
 class _Mediodia(_datetime):
-    """Fallo 135: el reloj del gateway marca siempre las 12:00 de hoy. El cupo de Gemini vuelve a empezar a las 09:00,
+    """Fallo 135: el reloj del gateway marca siempre las 12:00 de hoy. El cupo de Gemini vuelve a empezar a las 00:00 PT,
     y el resultado no puede depender de la hora a la que se lanza el test."""
 
     @classmethod
@@ -339,22 +339,43 @@ finally:
     gateway._acompletion_con_turno.original = original_a
 print("OK 10: una respuesta degenerada pasa a la siguiente reserva y, si ninguna vale, la sección lleva un aviso")
 
-# 11) Fallo 92: las peticiones de hoy a cada modelo de Gemini se guardan entre ejecuciones y vuelven a cero a las 09:00;
+# 11) Fallo 92: las peticiones de hoy a cada modelo de Gemini se guardan entre ejecuciones y vuelven a cero a las 00:00 PT;
 #     un «sin cupo» de Google lo deja agotado hasta el reinicio. El log lo dice al empezar el informe y al final
 import logging
 from datetime import datetime
 
 flash, lite = "gemini/gemini-3.6-flash", "gemini/gemini-3.5-flash-lite"
 gateway.CUPOS_PATH = Path(tempfile.mkdtemp()) / "cupos_gemini.json"
-assert gateway._dia_de_cupo("09:00", datetime(2026, 11, 13, 8, 59)) == "2026-11-12"   # antes de las 9, el de ayer
-assert gateway._dia_de_cupo("09:00", datetime(2026, 11, 13, 9, 0)) == "2026-11-13"
-ayer, hoy = datetime(2026, 11, 13, 8, 30), datetime(2026, 11, 13, 9, 30)
+# Horario de invierno: medianoche del Pacífico = 08:00 UTC.
+assert gateway._dia_de_cupo(
+    "00:00",
+    datetime(2026, 12, 22, 7, 59, tzinfo=timezone.utc),
+) == "2026-12-21"
+
+assert gateway._dia_de_cupo(
+    "00:00",
+    datetime(2026, 12, 22, 8, 0, tzinfo=timezone.utc),
+) == "2026-12-22"
+
+# Horario de verano: medianoche del Pacífico = 07:00 UTC.
+assert gateway._dia_de_cupo(
+    "00:00",
+    datetime(2026, 7, 15, 6, 59, tzinfo=timezone.utc),
+) == "2026-07-14"
+
+assert gateway._dia_de_cupo(
+    "00:00",
+    datetime(2026, 7, 15, 7, 0, tzinfo=timezone.utc),
+) == "2026-07-15"
+
+ayer = datetime(2026, 11, 12, 23, 30)
+hoy = datetime(2026, 11, 13, 0, 30)
 for _ in range(15):
     gateway._anotar_gemini(flash, ahora=ayer)
 gateway._anotar_gemini("mistral/mistral-large-4", ahora=hoy)  # solo cuenta Gemini
 estado = {m: (n, agotado) for m, n, _, agotado in gateway.cupos_gemini(ahora=ayer)}
 assert estado[flash] == (15, False) and estado[lite] == (0, False), estado
-assert gateway.cupos_gemini(ahora=hoy)[0][1] == 0  # a las 09:00 vuelve a empezar
+assert {m: n for m, n, _, _ in gateway.cupos_gemini(ahora=hoy)}[flash] == 0  # a las 00:00 PT vuelve a empezar
 for _ in range(3):
     gateway._anotar_gemini(flash, ahora=hoy)
 assert json.loads(gateway.CUPOS_PATH.read_text(encoding="utf-8"))["modelos"][flash]["peticiones"] == 3
@@ -430,9 +451,9 @@ with contextlib.redirect_stdout(log):
     gateway._consumo.clear()
     gateway._sumar(flash, 1000, 500)
     gateway.resumen_consumo()
-assert "[gateway] Al empezar el informe, cupo de Gemini (vuelve a empezar a las 09:00): " in log.getvalue()
-assert f"{flash}: agotado hasta las 09:00 (1 de 20 peticiones hoy)" in log.getvalue(), log.getvalue()
-assert f"  {flash}, cupo de hoy: agotado hasta las 09:00 (1 de 20 peticiones hoy)" in log.getvalue(), log.getvalue()
+assert "[gateway] Al empezar el informe, cupo de Gemini (vuelve a empezar a las 00:00 PT): " in log.getvalue()
+assert f"{flash}: agotado hasta las 00:00 PT (1 de 20 peticiones hoy)" in log.getvalue(), log.getvalue()
+assert f"  {flash}, cupo de hoy: agotado hasta las 00:00 PT (1 de 20 peticiones hoy)" in log.getvalue(), log.getvalue()
 gateway.CUPOS_PATH = Path(tempfile.mkdtemp()) / "cupos_gemini.json"
 for _ in range(9):
     gateway._anotar_gemini(flash)
@@ -441,7 +462,7 @@ with contextlib.redirect_stdout(log):
     gateway.escribir_cupos()
 assert f"{flash}: quedan 11 de 20 peticiones hoy" in log.getvalue(), log.getvalue()
 assert f"{lite}: quedan 20 de 20 peticiones hoy" in log.getvalue(), log.getvalue()
-print("OK 11: el cupo de Gemini se cuenta entre ejecuciones, vuelve a empezar a las 09:00 y un «sin cupo» lo agota")
+print("OK 11: el cupo de Gemini se cuenta entre ejecuciones, vuelve a empezar a las 00:00 PT y un «sin cupo» lo agota")
 
 # 12) Fallo 95: un 403 de plan (tier_not_allowed) no se reintenta, el modelo se salta durante el resto del proceso y el
 #     log lo dice una sola vez. El 14 nov, Mistral Large 4 lo dio en las 7 llamadas de redacción, con 2 reintentos cada una
@@ -568,7 +589,7 @@ gateway._reservas_por_minuto.clear()
 assert all(gateway._esperar_turno({"model": "gemini/x", "mock_response": "ok"}) == 0 for _ in range(10))
 print("OK 13: como mucho 5 peticiones por minuto a cada Gemini; las demás esperan su turno, también entre hilos")
 
-# 14) Fallo 99: un Gemini con el cupo del día agotado se salta hasta las 09:00, como uno fuera del plan, y no reserva
+# 14) Fallo 99: un Gemini con el cupo del día agotado se salta hasta las 00:00 PT, como uno fuera del plan, y no reserva
 #     hueco en el limitador. Al empezar el informe, si le quedan menos de las que gasta una ejecución, el log avisa. El
 #     16 nov, con gemini-3.6-flash agotado, las fases del roadmap esperaron hasta 90 s por un hueco suyo
 gateway._saltados.clear()
@@ -592,7 +613,7 @@ with contextlib.redirect_stdout(log):
                                                       model=flash))
 assert bi == tecnico[1] and flash not in bi.reservas, (bi, bi.reservas)
 assert f"se salta {flash} (sin cupo hoy)" in log.getvalue(), log.getvalue()
-assert log.getvalue().count(f"{flash} ha agotado el cupo del día: se salta hasta las 09:00") == 1, log.getvalue()
+assert log.getvalue().count(f"{flash} ha agotado el cupo del día: se salta hasta las 00:00 PT") == 1, log.getvalue()
 assert espera == 0 and flash not in gateway._reservas_por_minuto  # no reserva hueco
 assert nuevos["model"] == tecnico[1] and all(f["model"] != flash for f in nuevos.get("fallbacks", []))
 log = io.StringIO()
@@ -600,7 +621,7 @@ with contextlib.redirect_stdout(log):
     gateway.escribir_cupos()
 assert f"Ojo: a {flash} le quedan 0 peticiones hoy" in log.getvalue()
 gateway.CUPOS_PATH = Path(tempfile.mkdtemp()) / "cupos_gemini.json"  # el resto del test, con el cupo entero
-print("OK 14: un Gemini sin cupo del día se salta hasta las 09:00 sin esperar turno, y el log avisa si queda poco")
+print("OK 14: un Gemini sin cupo del día se salta hasta las 00:00 PT sin esperar turno, y el log avisa si queda poco")
 
 # 15) Fallo 100: el 503 («high demand») y el 429 por minuto de Gemini no se reintentan en el mismo modelo, y el 503
 #     aparta el modelo unos minutos. El 17 nov, cada 503 de 3.6 Flash se reintentó 2 veces y el cupo del día se acabó
