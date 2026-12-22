@@ -136,6 +136,53 @@ def _sin_cifras_nuevas(texto: str, validas: set[str], donde: str) -> str:
             buenas.append(frase.strip())
     return " ".join(buenas)
 
+def _kpis_porcentuales_del_caso(problem_case: dict | None) -> str:
+    """Recupera los KPIs originales expresados en porcentajes."""
+    campo = (problem_case or {}).get("kpis_de_exito")
+
+    if not isinstance(campo, dict):
+        return ""
+
+    valor = campo.get("value")
+
+    if isinstance(valor, list):
+        if not all(isinstance(v, str) for v in valor):
+            return ""
+        valor = "; ".join(valor)
+
+    if not isinstance(valor, str):
+        return ""
+
+    texto = re.sub(r"\s+", " ", valor).strip()
+
+    patron = r"\d+(?:[.,]\d+)?\s*%"
+
+    if not re.search(patron, texto):
+        return ""
+
+    # No trasladar importes u otras cifras sin interpretar.
+    restante = re.sub(patron, "", texto)
+
+    if re.search(r"\d|[€$£¥]", restante):
+        return ""
+
+    return texto
+
+
+def _sin_porcentajes_generados(texto: str) -> str:
+    """Conserva las frases que no contienen porcentajes generados."""
+    frases = re.split(r"(?<=[.!?…])\s+", texto or "")
+
+    return " ".join(
+        frase.strip()
+        for frase in frases
+        if frase.strip()
+        and not re.search(
+            r"%|\bpor\s+ciento\b|\bpercent\b",
+            frase,
+            re.IGNORECASE,
+        )
+    )
 
 def _frase(valor, tope: int, validas: set[str], donde: str) -> str:
     return _sin_cifras_nuevas(_palabras(valor, tope), validas, donde)
@@ -255,6 +302,8 @@ def resumir_propuesta(problem_case: dict | None = None) -> dict:
 # ── Llamada 2: general, puntos clave, fases del roadmap y CRISP-DM ──
 
 def _resumir_proyecto(soup, propuesta: dict, estados: dict, problem_case: dict | None, filas: list[dict]) -> dict:
+    kpis_cliente = _kpis_porcentuales_del_caso(problem_case)
+    respaldo = {"kpis_cliente": kpis_cliente} if kpis_cliente else {}
     textos = _textos_propuesta(soup)
     fases = {clave: texto for clave, div_id, _ in FASES
              if estados.get(div_id, SI) == SI and (texto := _texto(soup, div_id))}
@@ -284,32 +333,47 @@ def _resumir_proyecto(soup, propuesta: dict, estados: dict, problem_case: dict |
         + ", ".join(f"{c}: {n}" for c, n, _ in CRISP) + "), " + _VINETAS + "\n\n"
         + (f"El cliente ya tiene (se reutiliza): {', '.join(ya)}.\n\n" if ya else "")
         + f"{contexto_cliente(problem_case or {})}\n\nLO ESCRITO DEL PROYECTO:\n" + "\n\n".join(partes))
+    if kpis_cliente:
+        descripcion = (
+            "En resumen_general y puntos_clave no escribas porcentajes "
+            "ni reformules los objetivos cuantitativos del cliente. "
+            "Sus KPIs originales se mostraran por separado. "
+            "Describe cualitativamente los objetivos del proyecto.\n\n"
+            + descripcion
+        )
     try:
         bruto = _llamar(descripcion, "Un objeto JSON con el resumen general, los puntos clave, las fases y CRISP-DM.")
     except Exception as exc:
         logger.error("[resumen] La llamada 2 ha fallado (%s: %s): sin puntos clave ni resumen de las fases",
                      type(exc).__name__, exc)
-        return {}
+        return respaldo
     datos = _leer_json(bruto, ETIQUETA, "sin puntos clave ni resumen de las fases")
     if not isinstance(datos, dict) or not datos:
         logger.error("[resumen] Llamada 2 sin JSON: la pestaña Resumen sale sin puntos clave y las fases del roadmap, "
                      "sin interruptor")
-        return {}
+        return respaldo
     del_caso = _cifras_del_caso(problem_case)  # fallo 132 (parte 3)
     todo = _cifras(" ".join(list(textos.values()) + list(fases.values()))) | del_caso
     resultado = {"general": _frase(datos.get("resumen_general"), GENERAL, todo, "resumen general"),
                  "puntos": [], "fases": {}, "crisp": {}}
+    if kpis_cliente:
+        resultado["general"] = _sin_porcentajes_generados(
+            resultado["general"]
+        )
+        resultado["kpis_cliente"] = kpis_cliente
     trozos = inventario.trozos_del_cliente(problem_case)
     for punto in (datos.get("puntos_clave") or [])[:PUNTOS_CLAVE[0]]:
         texto, seccion = (punto.get("texto"), punto.get("seccion")) if isinstance(punto, dict) else (punto, None)
         texto = _frase(texto, PUNTOS_CLAVE[1], todo, "punto clave")
+        if kpis_cliente:
+            texto = _sin_porcentajes_generados(texto)
         servicio = _servicio_nombrado(texto, filas, trozos)
         if servicio:
             logger.warning("[resumen] Fuera un punto clave que nombra un servicio (%s)", servicio)
         elif texto:
             resultado["puntos"].append((texto, seccion if isinstance(seccion, str) else None))
     if len(resultado["puntos"]) < 4:  # fallo 132 (parte 3): sin llamadas nuevas, con los que queden
-        logger.warning("[resumen] Solo %d puntos clave tras quitar los que nombran servicios", len(resultado["puntos"]))
+        logger.warning("[resumen] Solo %d puntos clave tras aplicar las validaciones", len(resultado["puntos"]))
     for clave, texto in fases.items():
         entrada = (datos.get("fases") or {}).get(clave)
         validas = _cifras(texto) | del_caso
@@ -486,8 +550,22 @@ def montar_resumen(soup, propuesta: dict, proyecto: dict, cifras: dict, estados:
     general = soup.find(id="resumen-general")
     if general is not None:
         general.clear()
-        if proyecto.get("general"):
-            general.string = proyecto["general"]
+
+        texto = (proyecto.get("general") or "").strip()
+        kpis = proyecto.get("kpis_cliente") or ""
+
+        if kpis:
+            if texto and texto[-1] not in ".!?…":
+                texto += "."
+
+            texto = (
+                f"{texto} Objetivos de éxito: {kpis}"
+                if texto
+                else f"Objetivos de éxito: {kpis}"
+            )
+
+        if texto:
+            general.string = texto
     bloques = soup.find(id="resumen-bloques")
     if bloques is not None:
         bloques.clear()
