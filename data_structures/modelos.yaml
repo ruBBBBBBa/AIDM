@@ -88,8 +88,8 @@ proveedores:
 # la reserva (num_retries; si no se dice, el de su proveedor o 2) y el tope de tiempo (timeout, en segundos; si no se
 # dice, el de su proveedor o el de timeout_por_defecto).
 modelos:
-  groq/openai/gpt-oss-20b: {max_tokens: 4096, num_retries: 0}    # 8.000 TPM: si no cabe, a la reserva sin reintentar
-  groq/openai/gpt-oss-120b: {max_tokens: 4096, num_retries: 0}   # 8.000 TPM
+  groq/openai/gpt-oss-20b: {max_tokens: 4096, num_retries: 0, tokens_por_minuto: 8000}    # 8.000 TPM: si no cabe, a la reserva sin reintentar
+  groq/openai/gpt-oss-120b: {max_tokens: 4096, num_retries: 0, tokens_por_minuto: 8000}   # 8.000 TPM
   
   cloudflare/@cf/openai/gpt-oss-120b: {max_tokens: 8192}         # 10.000 neuronas al día, para todos sus modelos; los costes gastaron 5.527
   cloudflare/@cf/qwen/qwen2.5-coder-32b-instruct: {max_tokens: 4096}

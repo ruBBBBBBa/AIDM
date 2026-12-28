@@ -140,6 +140,14 @@ def motivo_sin_reintento(modelo, error) -> str:
     es_429 = codigo == 429 or re.search(r"\b429\b|RESOURCE_EXHAUSTED|RateLimit", texto, re.IGNORECASE)
     # Fallo 112: el 18 nov, ministral dio 429 en el discovery y LiteLLM lo reintentó 3 veces (unos 8 s) antes de pasar a
     # Flash-Lite, que respondió igualmente. Un 429 de Mistral pasa a la reserva sin reintentar.
+    if (
+        str(modelo or "").startswith("groq/")
+        and es_429
+        and re.search(r"request too large", texto, re.IGNORECASE)
+        and re.search(r"TPM|tokens per minute", texto, re.IGNORECASE)
+    ):
+        return "429 (peticion supera el limite TPM)"
+
     if str(modelo or "").startswith("mistral/"):
         return "429 (límite de velocidad)" if es_429 else ""
     if not str(modelo or "").startswith("gemini/"):
@@ -238,6 +246,100 @@ def _sin_saltados(kwargs: dict) -> dict:
     if quedan[1:]:
         nuevos["fallbacks"] = quedan[1:]
     return nuevos
+
+
+
+def _peticion_cabe_tpm(kwargs: dict, config: dict) -> bool:
+    """Comprueba el presupuesto estimado de tokens sin llamar al modelo."""
+    modelo = str(kwargs.get("model", ""))
+    proveedor = modelo.partition("/")[0]
+
+    reglas = {
+        **((config.get("proveedores") or {}).get(proveedor) or {}),
+        **((config.get("modelos") or {}).get(modelo) or {}),
+    }
+
+    limite = reglas.get("tokens_por_minuto")
+    mensajes = kwargs.get("messages")
+
+    if not limite or not isinstance(mensajes, (list, tuple)):
+        return True
+
+    try:
+        opciones = {"model": modelo, "messages": mensajes}
+
+        for clave in ("tools", "tool_choice"):
+            if kwargs.get(clave) is not None:
+                opciones[clave] = kwargs[clave]
+
+        entrada = litellm.token_counter(**opciones)
+
+        salida = max(
+            int(kwargs.get("max_tokens") or 0),
+            int(kwargs.get("max_completion_tokens") or 0),
+        ) or int(reglas.get("max_tokens") or 0)
+
+        total = int(entrada) + salida
+        limite = int(limite)
+
+    except Exception:
+        return True
+
+    if total <= limite:
+        return True
+
+    _escribir(
+        f"[gateway] {modelo} excluido para esta peticion: "
+        f"{total} tokens estimados superan su limite de {limite} TPM"
+    )
+    return False
+
+
+def _sin_incompatibles_tpm(kwargs: dict) -> dict:
+    """Excluye modelos incompatibles solo para la peticion actual."""
+    config = _config()
+
+    reservas = [
+        r if isinstance(r, dict) else {"model": str(r)}
+        for r in kwargs.get("fallbacks") or []
+    ]
+
+    base = {
+        k: v for k, v in kwargs.items()
+        if k not in (
+            "num_retries", "timeout", "max_tokens",
+            "max_completion_tokens", "fallbacks",
+        )
+    }
+
+    quedan = [
+        r for r in reservas
+        if _peticion_cabe_tpm({**base, **r}, config)
+    ]
+
+    if _peticion_cabe_tpm(kwargs, config):
+        if len(quedan) == len(reservas):
+            return kwargs
+
+        resultado = dict(kwargs)
+        if quedan:
+            resultado["fallbacks"] = quedan
+        else:
+            resultado.pop("fallbacks", None)
+        return resultado
+
+    if not quedan:
+        raise ValueError(
+            "Ningun modelo candidato admite el presupuesto "
+            "estimado de tokens de esta peticion"
+        )
+
+    resultado = {**base, **quedan[0]}
+
+    if quedan[1:]:
+        resultado["fallbacks"] = quedan[1:]
+
+    return resultado
 
 
 def modelos_de(tarea: str, config: dict | None = None, con_saltados: bool = False) -> tuple[str, list[str]]:
@@ -972,6 +1074,7 @@ def _completion_registrada(*args, **kwargs):
     if not tarea:
         return original(*args, **kwargs)
     kwargs = _sin_saltados(kwargs)  # fallo 95: los modelos fuera del plan no se llaman
+    kwargs = _sin_incompatibles_tpm(kwargs)
     inicio = time.monotonic()
     esperas = []
     token_esperas = _esperas_llamada.set(esperas)
