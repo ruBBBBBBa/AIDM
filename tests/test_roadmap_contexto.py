@@ -406,15 +406,17 @@ puntos = sopa.select("#resumen-puntos > li")
 assert [(li.get_text(), li.a["href"] if li.a else None) for li in puntos] == [
     ("Los datos se reúnen en un único lugar.", "#seccion-arquitectura"),
     ("Los cuadros de ventas llegan a dirección.", "#fase-visualizacion"),
-    ("El equipo se forma desde el principio.", None)], puntos
+    ("El equipo se forma desde el principio.", None),
+    ("Reglas claras sobre quién ve cada dato.", "#seccion-gobernanza")], puntos
 assert any("nombra un servicio (AWS Step Functions)" in a for a in avisos), avisos
-# El flujo y el CRISP-DM, con sus puntos; la pestaña de Asier aún no lee #crisp-datos: oculta y sin enlaces
+# El flujo y CRISP-DM, con sus puntos: pestaña visible y enlaces activos
 nodos = sopa.select("#resumen-flujo .rdm-pipe-node")
 assert [n.get("href") for n in nodos] == [f"#{d}" for _, _, d in rs.FASES] and not any(n.get("onclick") for n in nodos)
 assert [li.get_text() for li in nodos[0].select(".resumen-puntos-fase li")] == ["El ERP y el CRM", "Ficheros de ventas"]
-assert sopa.find(id="tab-crispdm").has_attr("hidden") and any("no lee #crisp-datos" in a for a in avisos), avisos
+assert not sopa.find(id="tab-crispdm").has_attr("hidden") and not any("no lee #crisp-datos" in a for a in avisos), avisos
 fases_crisp = sopa.select("#resumen-crisp .crisp-phase")
-assert len(fases_crisp) == 6 and all(f.name == "div" for f in fases_crisp), fases_crisp
+assert len(fases_crisp) == 6 and all(f.name == "a" for f in fases_crisp), fases_crisp
+assert [f.get("href") for f in fases_crisp] == [f"#{i}" for _, _, i in rs.CRISP]
 assert fases_crisp[0].select_one(".resumen-puntos-fase li").get_text() == "Punto de negocio"
 assert json.loads(sopa.find(id="crisp-datos").string)["1"] == {"titulo": "01 · Comprensión del negocio",
                                                               "actividades": ["Punto de negocio"]}
@@ -465,10 +467,11 @@ finally:
     logging.getLogger("aidm").removeHandler(recoger)
 assert [li.get_text() for li in sopa.select("#resumen-puntos > li")] == [
     "Los datos de Business Central y de los TPV llegan cada noche a Azure.",
-    "Un Lakehouse (un almacén único) alimenta los cuadros de Power BI."], sopa.select("#resumen-puntos > li")
+    "Un Lakehouse (un almacén único) alimenta los cuadros de Power BI.",
+    "Un almacén único para los datos."], sopa.select("#resumen-puntos > li")
 assert sum("nombra un servicio (Microsoft Fabric OneLake)" in a for a in avisos) == 2, avisos
 assert any("nombra un servicio (Power BI Premium)" in a for a in avisos), avisos
-assert any("Solo 2 puntos clave" in a for a in avisos), avisos
+assert any("Solo 3 puntos clave" in a for a in avisos), avisos
 assert [li.get_text() for li in sopa.select("#resumen-flujo .rdm-pipe-node")[0].select(".resumen-puntos-fase li")] == [
     SIN_COMA, "Los datos se revisan antes de cargarse"]
 riesgos = sopa.find(id="seccion-arquitectura").find_parent(class_="section-card").select(".resumen-seccion li")
