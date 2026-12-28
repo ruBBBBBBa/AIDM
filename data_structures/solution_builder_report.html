@@ -4096,94 +4096,36 @@ Estas tareas se ejecutan cómodamente con scripts Python dentro de Glue (Python�
 
 /* ===== INTERACCIÓN CRISP-DM ===== */
 
-function obtenerExtractoInforme(id, maxCaracteres = 350) {
-  const elemento = document.getElementById(id);
+function leerFasesCrisp() {
+  const origen = document.getElementById("crisp-datos");
 
-  if (!elemento) {
-    return "Información no disponible en el informe.";
+  if (!origen) return {};
+
+  try {
+    const datos = JSON.parse(origen.textContent);
+
+    return datos && typeof datos === "object" &&
+      !Array.isArray(datos) ? datos : {};
+  } catch (error) {
+    console.warn("No se pudieron leer los datos CRISP-DM", error);
+    return {};
   }
-
-  const texto = (elemento.textContent || "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  if (!texto) {
-    return "Información pendiente de completar.";
-  }
-
-  if (texto.length <= maxCaracteres) {
-    return texto;
-  }
-
-  return texto.slice(0, maxCaracteres).trimEnd() + "…";
 }
 
-const crispFases = {
-  
-  1: {
-    titulo: "01 · Comprensión del negocio",
-    descripcion: "Objetivos de negocio, indicadores de éxito y plataforma recomendada para el proyecto.",
-    actividades: [
-      "Objetivos y KPIs: " + obtenerExtractoInforme("content-data-ai", 350),
-      "Plataforma recomendada: " + obtenerExtractoInforme("content-platform", 350)
-    ]
-  },
+const crispFases = leerFasesCrisp();
 
-  
-  2: {
-   titulo: "02 · Comprensión de los datos",
-    descripcion: "Análisis de las fuentes de información identificadas por AIDM.",
-    actividades: [
-      obtenerExtractoInforme("roadmap-sources", 500)
-    ]
-  },
+const botonesCrisp = document.querySelectorAll(
+  "#tab-crispdm button.crisp-phase[data-phase]"
+);
 
-  3: {
-    titulo: "03 · Preparación de los datos",
-    descripcion: "Procesos de ingesta, almacenamiento y transformación propuestos por AIDM.",
-    actividades: [
-      "Ingesta: " + obtenerExtractoInforme("roadmap-ingestion", 250),
-      "Almacenamiento: " + obtenerExtractoInforme("roadmap-storage", 250),
-      "ETL: " + obtenerExtractoInforme("roadmap-etl", 250)
-    ]
-  },
-  
-  4: {
-    titulo: "04 · Modelado",
-    descripcion: "Propuesta de modelado y análisis generada por AIDM.",
-    actividades: [
-     obtenerExtractoInforme("roadmap-modeling", 500)
-    ]
-  },
-
- 5: {
-  titulo: "05 · Evaluación",
-  descripcion: "Indicadores, criterios de validación y evaluación de la solución propuesta.",
-  actividades: [
-    "KPIs y resultados esperados: " + obtenerExtractoInforme("content-bi", 350),
-    "Validación del modelo: " + obtenerExtractoInforme("roadmap-ml", 350)
-  ]
-},
-
-6: {
-  titulo: "06 · Despliegue",
-  descripcion: "Operación, implantación y visualización de los resultados del proyecto.",
-  actividades: [
-    "Operación y despliegue: " + obtenerExtractoInforme("roadmap-ml", 350),
-    "Visualización y seguimiento: " + obtenerExtractoInforme("roadmap-bi", 350),
-    "Arquitectura de implantación: " + obtenerExtractoInforme("content-architecture", 250)
-  ]
-},
-};
-
-document.querySelectorAll(".crisp-phase").forEach(boton => {
+botonesCrisp.forEach(boton => {
   boton.addEventListener("click", () => {
     const fase = crispFases[boton.dataset.phase];
     const panel = document.getElementById("crisp-details");
 
-    if (!fase || !panel) return;
+    if (!panel) return;
 
-    document.querySelectorAll(".crisp-phase").forEach(b => {
+    botonesCrisp.forEach(b => {
       b.classList.remove("active");
       b.setAttribute("aria-pressed", "false");
     });
@@ -4194,23 +4136,36 @@ document.querySelectorAll(".crisp-phase").forEach(boton => {
     panel.replaceChildren();
 
     const titulo = document.createElement("h3");
-    titulo.textContent = fase.titulo;
+    titulo.textContent =
+      fase?.titulo || boton.textContent.trim();
 
-    const descripcion = document.createElement("p");
-    descripcion.textContent = fase.descripcion;
+    panel.appendChild(titulo);
+
+    const actividades = Array.isArray(fase?.actividades)
+      ? fase.actividades.filter(a =>
+          typeof a === "string" && a.trim()
+        )
+      : [];
+
+    if (!actividades.length) {
+      const aviso = document.createElement("p");
+      aviso.textContent =
+        "No se han generado actividades para esta fase.";
+      panel.appendChild(aviso);
+      return;
+    }
 
     const lista = document.createElement("ul");
 
-    fase.actividades.forEach(actividad => {
+    actividades.forEach(actividad => {
       const elemento = document.createElement("li");
       elemento.textContent = actividad;
       lista.appendChild(elemento);
     });
 
-    panel.append(titulo, descripcion, lista);
+    panel.appendChild(lista);
   });
 });
-
 
 </script>
 </body>

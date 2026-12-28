@@ -280,7 +280,7 @@ CIFRAS = {"total_etiqueta": "Coste total (equipo incluido)", "total": "50.000 �
           "al_mes": ""}
 
 
-def montar(no_aplican=None, ya=None, sin_generar=(), crisp_lee=False) -> BeautifulSoup:
+def montar(no_aplican=None, ya=None, sin_generar=(), crisp_lee=True) -> BeautifulSoup:
     rb.REPORT_PATH = Path(tempfile.mkdtemp()) / "informe_generado.html"
     shutil.copy(utils.PLANTILLA_INFORME, rb.REPORT_PATH)
     rb.inject_roadmap_into_html(*[f"Texto de la fase {n}." for n in range(7)], no_aplican=no_aplican or {},
@@ -288,10 +288,15 @@ def montar(no_aplican=None, ya=None, sin_generar=(), crisp_lee=False) -> Beautif
     sopa = BeautifulSoup(rb.REPORT_PATH.read_text(encoding="utf-8"), "html.parser")
     for div_id in sin_generar:
         sopa.find(id=div_id).clear()
-    if crisp_lee:  # como lo dejará Asier: su JS lee los textos de #crisp-datos
-        script = sopa.new_tag("script")
-        script.string = 'const datos = JSON.parse(document.getElementById("crisp-datos").textContent);'
-        sopa.body.append(script)
+    if not crisp_lee:
+        # Simular una plantilla antigua sin el lector CRISP-DM.
+        for script in sopa.find_all("script"):
+            if script.string:
+                script.string = script.string.replace(
+                    'document.getElementById("crisp-datos")',
+                    "null",
+                )
+    assert rs._crisp_lee_datos(sopa) == crisp_lee
     estados = {**{d: rb.NO for d in no_aplican or {}}, **{d: rb.YA for d in ya or {}}}
     rs.montar_resumen(sopa, PROPUESTA, PROYECTO, CIFRAS, estados)
     return BeautifulSoup(str(sopa), "html.parser")  # como queda escrito en el informe
@@ -316,8 +321,7 @@ comprobar_enlaces(sopa)
 assert [a["href"] for a in sopa.select("#resumen-bloques > a")] == [f"#{d}" for *_, d in rs.SECCIONES + [rs.COSTES]]
 assert [a["href"] for a in sopa.select("#resumen-flujo a.rdm-pipe-node")] == [f"#{d}" for *_, d in rs.FASES]
 assert sopa.select_one(".resumen-pdf")["onclick"] == "window.print()"
-assert len(sopa.select(".volver-resumen")) == 6 + 7, "un «Volver» por sección de destino (sin CRISP-DM, oculta)"
-
+assert len(sopa.select(".volver-resumen")) == 6 + 7 + 1, "un «Volver» por destino, incluido CRISP-DM"
 # b) Ops «no», Fuentes e Ingesta «ya lo tiene» y gobernanza sin generar
 sopa = montar(no_aplican={"roadmap-ml": "sin modelos"}, ya={"roadmap-sources": "su ERP", "roadmap-ingestion": "SSIS"},
               sin_generar=["content-governance"])
@@ -350,7 +354,15 @@ for crisp_lee in (False, True):
         assert tab.find("a", class_="volver-resumen") is not None
     else:
         assert all(n.name == "div" for n in nodos), "con la pestaña oculta, los nodos van sin enlace"
-    assert len(json.loads(sopa.find(id="crisp-datos").string)) == 6
+    datos_crisp = json.loads(sopa.find(id="crisp-datos").string)
+
+    assert datos_crisp == {
+        str(n): {
+            "titulo": f"{n:02d} · {nombre}",
+            "actividades": PROYECTO["crisp"][clave],
+        }
+        for n, (clave, nombre, _) in enumerate(rs.CRISP, start=1)
+    }
 
 # d) La web deja abrir el diálogo de imprimir (window.print) desde el iframe del informe
 assert "allow-modals" in re.search(r'<iframe id="report" sandbox="([^"]+)"', Path("index.html").read_text(
