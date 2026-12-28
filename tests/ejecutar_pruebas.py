@@ -150,20 +150,23 @@ def ejecutar_test(
         "import os, sys; "
         "import almacen; "
         "assert almacen.URL == os.environ['AIDM_DB_URL']; "
-        "import pytest; "
-        "raise SystemExit(pytest.main(sys.argv[1:]))"
     )
 
+    if archivo.name in TESTS_SCRIPTS:
+        codigo += (
+            "import runpy; "
+            "runpy.run_path(sys.argv[1], run_name='__main__')"
+        )
+        argumentos = [str(archivo)]
+    else:
+        codigo += (
+            "import pytest; "
+            "raise SystemExit(pytest.main(sys.argv[1:]))"
+        )
+        argumentos = [str(archivo), "-v", "-s"]
+
     resultado = subprocess.run(
-        [
-            sys.executable,
-            "-u",
-            "-c",
-            codigo,
-            str(archivo),
-            "-v",
-            "-s",
-        ],
+        [sys.executable, "-u", "-c", codigo, *argumentos],
         cwd=RAIZ,
         env=entorno,
         check=False,
@@ -173,15 +176,13 @@ def ejecutar_test(
 
     return resultado.returncode, segundos
 
+
 def clasificar_resultado(codigo: int, archivo: Path) -> str:
-    """Interpreta el resultado de pytest."""
+    """Clasifica el resultado segun el tipo de prueba."""
     if codigo == 0:
-        return "OK"
+        return "OK_SCRIPT" if archivo.name in TESTS_SCRIPTS else "OK"
 
-    if codigo == 5:
-        if archivo.name in TESTS_SCRIPTS:
-            return "OK_SCRIPT"
-
+    if codigo == 5 and archivo.name not in TESTS_SCRIPTS:
         return "SIN_TESTS"
 
     return "ERROR"
