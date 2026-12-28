@@ -477,7 +477,7 @@ def test_leer_metricas_sesion():
             )
 
 def test_registrar_llamada_segundos_espera():
-    if not os.getenv("AIDM_DB_URL_TEST"):
+    if not almacen.URL or not os.getenv("AIDM_DB_URL_TEST"):
         pytest.skip("PostgreSQL de pruebas no configurado")
 
     with almacen._conexion() as con:
@@ -519,7 +519,7 @@ def test_registrar_llamada_segundos_espera():
             )
 
 def test_metricas_segundos_espera():
-    if not os.getenv("AIDM_DB_URL_TEST"):
+    if not almacen.URL or not os.getenv("AIDM_DB_URL_TEST"):
         pytest.skip("PostgreSQL de pruebas no configurado")
 
     with almacen._conexion() as con:
