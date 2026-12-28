@@ -372,8 +372,67 @@ def _resumir_proyecto(soup, propuesta: dict, estados: dict, problem_case: dict |
             logger.warning("[resumen] Fuera un punto clave que nombra un servicio (%s)", servicio)
         elif texto:
             resultado["puntos"].append((texto, seccion if isinstance(seccion, str) else None))
-    if len(resultado["puntos"]) < 4:  # fallo 132 (parte 3): sin llamadas nuevas, con los que queden
-        logger.warning("[resumen] Solo %d puntos clave tras aplicar las validaciones", len(resultado["puntos"]))
+        # Completar los puntos clave con los resúmenes de la primera llamada.
+    if len(resultado["puntos"]) < 4:
+        anteriores = len(resultado["puntos"])
+        secciones_usadas = {s for _, s in resultado["puntos"]}
+        vistos = {_normalize_text(t) for t, _ in resultado["puntos"]}
+
+        for clave in textos:
+            if len(resultado["puntos"]) >= 4:
+                break
+
+            if clave in secciones_usadas:
+                continue
+
+            candidato = (propuesta.get(clave) or {}).get("para_todos")
+
+            if not isinstance(candidato, str):
+                continue
+
+            candidato = candidato.strip()
+
+            if len(candidato.split()) > PUNTOS_CLAVE[1]:
+                candidato = re.split(
+                    r"(?<=[.!?…])\s+", candidato, maxsplit=1
+                )[0]
+
+            if len(candidato.split()) > PUNTOS_CLAVE[1]:
+                continue
+
+            validas = _cifras(textos[clave]) | del_caso
+            candidato = _frase(
+                candidato, PUNTOS_CLAVE[1], validas, "punto clave de respaldo"
+            )
+
+            if kpis_cliente:
+                candidato = _sin_porcentajes_generados(candidato)
+
+            if not candidato or _servicio_nombrado(candidato, filas, trozos):
+                continue
+
+            normalizado = _normalize_text(candidato)
+
+            if normalizado in vistos:
+                continue
+
+            resultado["puntos"].append((candidato, clave))
+            vistos.add(normalizado)
+            secciones_usadas.add(clave)
+
+        recuperados = len(resultado["puntos"]) - anteriores
+
+        if recuperados:
+            logger.info(
+                "[resumen] Recuperados %d puntos clave de la primera llamada",
+                recuperados,
+            )
+
+    if len(resultado["puntos"]) < 4:
+        logger.warning(
+            "[resumen] Solo %d puntos clave tras aplicar las validaciones",
+            len(resultado["puntos"]),
+        )
     for clave, texto in fases.items():
         entrada = (datos.get("fases") or {}).get(clave)
         validas = _cifras(texto) | del_caso
