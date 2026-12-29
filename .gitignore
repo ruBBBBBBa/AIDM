@@ -36,3 +36,5 @@ data_structures/posicionamiento.json
 data_structures/posicionamiento.tmp
 
 .idmenv/
+
+data_structures/cupo_cloudflare.json*

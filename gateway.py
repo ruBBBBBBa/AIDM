@@ -148,6 +148,9 @@ def motivo_sin_reintento(modelo, error) -> str:
     ):
         return "429 (peticion supera el limite TPM)"
 
+    if str(modelo or "").startswith("cloudflare/") and sin_cupo_cloudflare(error):
+        return "429 (cupo diario Cloudflare)"
+
     if str(modelo or "").startswith("mistral/"):
         return "429 (límite de velocidad)" if es_429 else ""
     if not str(modelo or "").startswith("gemini/"):
@@ -186,6 +189,10 @@ def sin_reintentar(modelo, error, ahora: float | None = None) -> bool:
     motivo = motivo_sin_reintento(modelo, error)
     if not motivo:
         return False
+    if motivo == "429 (cupo diario Cloudflare)":
+        _anotar_cloudflare()
+        return True
+
     modelo, minutos = str(modelo), 0.0
     nuevo = True
     if motivo.startswith("503"):
@@ -247,6 +254,64 @@ def _sin_saltados(kwargs: dict) -> dict:
         nuevos["fallbacks"] = quedan[1:]
     return nuevos
 
+
+
+
+def _error_cloudflare_local(modelo: str):
+    return litellm.RateLimitError(
+        "Cloudflare daily free allocation of 10000 neurons exhausted. "
+        "Local gateway exclusion until 00:00 UTC.",
+        llm_provider="cloudflare",
+        model=modelo,
+    )
+
+
+def _sin_cloudflare_agotado(kwargs: dict) -> dict:
+    if not cloudflare_agotado():
+        return kwargs
+
+    modelo = str(kwargs.get("model", ""))
+
+    reservas = [
+        r if isinstance(r, dict) else {"model": str(r)}
+        for r in kwargs.get("fallbacks") or []
+    ]
+
+    quedan = [
+        r for r in reservas
+        if not str(r.get("model", "")).startswith("cloudflare/")
+    ]
+
+    if not modelo.startswith("cloudflare/"):
+        if len(quedan) == len(reservas):
+            return kwargs
+
+        resultado = dict(kwargs)
+
+        if quedan:
+            resultado["fallbacks"] = quedan
+        else:
+            resultado.pop("fallbacks", None)
+
+        return resultado
+
+    if not quedan:
+        raise _error_cloudflare_local(modelo)
+
+    base = {
+        k: v for k, v in kwargs.items()
+        if k not in (
+            "num_retries", "timeout", "max_tokens",
+            "max_completion_tokens", "fallbacks",
+        )
+    }
+
+    resultado = {**base, **quedan[0]}
+
+    if quedan[1:]:
+        resultado["fallbacks"] = quedan[1:]
+
+    return resultado
 
 
 def _peticion_cabe_tpm(kwargs: dict, config: dict) -> bool:
@@ -359,7 +424,12 @@ def modelos_de(tarea: str, config: dict | None = None, con_saltados: bool = Fals
     if con_saltados:
         return perfil, lista
     fuera = _fuera_de_juego()  # fallo 99: también los agotados del día
-    return perfil, [m for m in lista if m not in fuera] or lista
+    agotado_cf = cloudflare_agotado()
+    return perfil, [
+        m for m in lista
+        if m not in fuera
+        and not (agotado_cf and str(m).startswith("cloudflare/"))
+    ] or lista
 
 
 def modelo(tarea: str) -> ModeloDeTarea:
@@ -548,6 +618,101 @@ def sin_cupo_diario(error) -> bool:
     return bool(_SIN_CUPO.search(texto) and _CUPO_DIARIO.search(texto))
 
 
+
+# Cuota diaria compartida de Cloudflare (reinicio a las 00:00 UTC).
+CUPOS_CLOUDFLARE_PATH = Path("data_structures/cupo_cloudflare.json")
+_bloqueo_cloudflare = threading.Lock()
+_dia_cloudflare_agotado = None
+
+
+def sin_cupo_cloudflare(error) -> bool:
+    texto = str(error).lower()
+    return (
+        "daily free allocation" in texto
+        and "neurons" in texto
+        and ("used up" in texto or "exhausted" in texto)
+    )
+
+
+def _dia_cloudflare(ahora: datetime | None = None) -> str:
+    zona = ZoneInfo("UTC")
+
+    if ahora is None:
+        ahora = datetime.now(zona)
+    elif ahora.tzinfo is None:
+        ahora = ahora.replace(tzinfo=zona)
+    else:
+        ahora = ahora.astimezone(zona)
+
+    return ahora.date().isoformat()
+
+
+def _leer_cloudflare(dia: str) -> bool:
+    try:
+        datos = json.loads(
+            CUPOS_CLOUDFLARE_PATH.read_text(encoding="utf-8")
+        )
+        return (
+            isinstance(datos, dict)
+            and datos.get("dia") == dia
+            and datos.get("agotado") is True
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def cloudflare_agotado(ahora: datetime | None = None) -> bool:
+    dia = _dia_cloudflare(ahora)
+
+    with _bloqueo_cloudflare:
+        return (
+            _dia_cloudflare_agotado == dia
+            or _leer_cloudflare(dia)
+        )
+
+
+def _anotar_cloudflare(ahora: datetime | None = None) -> None:
+    global _dia_cloudflare_agotado
+
+    dia = _dia_cloudflare(ahora)
+
+    with _bloqueo_cloudflare:
+        if _dia_cloudflare_agotado == dia:
+            return
+
+        previo = _leer_cloudflare(dia)
+        _dia_cloudflare_agotado = dia
+
+        if previo:
+            return
+
+        temporal = CUPOS_CLOUDFLARE_PATH.with_name(
+            CUPOS_CLOUDFLARE_PATH.name
+            + f".{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+
+        try:
+            CUPOS_CLOUDFLARE_PATH.parent.mkdir(
+                parents=True, exist_ok=True
+            )
+            temporal.write_text(
+                json.dumps({"dia": dia, "agotado": True}),
+                encoding="utf-8",
+            )
+            temporal.replace(CUPOS_CLOUDFLARE_PATH)
+
+        except OSError:
+            try:
+                temporal.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    _escribir(
+        "[gateway] Cloudflare ha agotado su cuota diaria: "
+        "se excluyen todos sus modelos hasta las 00:00 UTC"
+    )
+
+
 ZONA_CUPO_GEMINI = ZoneInfo("America/Los_Angeles")
 
 
@@ -692,6 +857,8 @@ class _FiltroDeLiteLLM(logging.Filter):
                 return True
             modelo, texto = m.groups()
             error = record.exc_info[1] if record.exc_info and record.exc_info[1] else None
+            if modelo.startswith("cloudflare/") and sin_cupo_cloudflare(f"{texto} {error or ''}"):
+                _anotar_cloudflare()
             if modelo.startswith("gemini/") and sin_cupo_diario(f"{texto} {error or ''}"):  # fallo 92: solo el diario
                 _anotar_gemini(modelo, agotado=True)
             del_proveedor = (error is not None and type(error).__module__.startswith("litellm")) or (
@@ -949,6 +1116,11 @@ def _anotar_espera(segundos: float) -> None:
 
 async def _acompletion_con_turno(*args, **kwargs):
     """Fallo 96: cada modelo de la lista de reservas va por litellm.acompletion: aquí espera su turno si hace falta."""
+    modelo = str(kwargs.get("model", ""))
+
+    if modelo.startswith("cloudflare/") and cloudflare_agotado():
+        raise _error_cloudflare_local(modelo)
+
     espera = _esperar_turno(kwargs)
     if espera > 0:
         inicio_espera = time.monotonic()
@@ -959,7 +1131,12 @@ async def _acompletion_con_turno(*args, **kwargs):
             _anotar_espera(
                 time.monotonic() - inicio_espera
             )
-    return await _acompletion_con_turno.original(*args, **kwargs)
+    try:
+        return await _acompletion_con_turno.original(*args, **kwargs)
+    except Exception as exc:
+        if modelo.startswith("cloudflare/") and sin_cupo_cloudflare(exc):
+            _anotar_cloudflare()
+        raise
 
 
 # --- Fallo 147: un solo event loop para las llamadas con reservas ---
@@ -1074,6 +1251,7 @@ def _completion_registrada(*args, **kwargs):
     if not tarea:
         return original(*args, **kwargs)
     kwargs = _sin_saltados(kwargs)  # fallo 95: los modelos fuera del plan no se llaman
+    kwargs = _sin_cloudflare_agotado(kwargs)
     kwargs = _sin_incompatibles_tpm(kwargs)
     inicio = time.monotonic()
     esperas = []
@@ -1082,6 +1260,9 @@ def _completion_registrada(*args, **kwargs):
     try:
         respuesta = _llamar(original, args, kwargs)
     except Exception as exc:
+        if str(kwargs.get("model", "")).startswith("cloudflare/") and sin_cupo_cloudflare(exc):
+            _anotar_cloudflare()
+
         if fuera_del_plan(exc):
             _saltar(kwargs.get("model"), exc)
 
