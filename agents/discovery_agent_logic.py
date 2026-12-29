@@ -554,11 +554,22 @@ def _build_assistant_reply(
     return f"Gracias, lo he guardado. Para avanzar, necesito este dato: {next_question}"
 
 
+class _DiscoveryNoDisponible(RuntimeError):
+    """No se ha podido consultar el servicio de IA."""
+
+
+MENSAJE_IA_NO_DISPONIBLE = (
+    "El servicio de inteligencia artificial no está disponible "
+    "en este momento. Los datos anteriores de tu proyecto se "
+    "conservan. Intenta enviar tu último mensaje más tarde."
+)
+
+
 def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]] | None) -> dict[str, Any]:
     allowed_fields = set(TEXT_FIELDS) | set(LIST_FIELDS)
     model_name = gateway.modelo("discovery")
     if not model_name:
-        return {"updates": [], "assistant_reply": "", "update_status": None}
+        raise _DiscoveryNoDisponible("Sin modelo configurado")
 
     problem_case = load_problem_case()
     pending = _get_pending_fields(problem_case)
@@ -621,15 +632,18 @@ def _propose_plan_with_agent(user_prompt: str, chat_history: list[dict[str, str]
     )
 
     print(f"Ejecutando discovery con modelo {model_name}...")
-    response = gateway.completar(  # gateway (2): la llamada queda registrada, con las reservas del perfil
-        model=model_name,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
-        ],
-        temperature=0.1,
-        num_retries=3,
-    )
+    try:
+        response = gateway.completar(  # gateway (2): la llamada queda registrada, con las reservas del perfil
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            temperature=0.1,
+            num_retries=3,
+        )
+    except Exception as exc:
+        raise _DiscoveryNoDisponible("Fallo del servicio de IA") from exc
 
     raw_output = response.choices[0].message.content or ""
     gateway.log_contenido("discovery", f"Raw output del agente:\n{raw_output}")  # fallo 13: lo que dice el cliente
@@ -653,6 +667,16 @@ def run_agent(user_prompt, chat_history: list[dict[str, str]] | None = None):
     futuro = _pedir_estado(problem_case_before, user_prompt, chat_history)  # fallo 68: a la vez que el LLM
     try:
         plan = _propose_plan_with_agent(user_prompt, chat_history)
+    except _DiscoveryNoDisponible as exc:
+        cancelar = getattr(futuro, "cancel", None)
+        if callable(cancelar):
+            cancelar()
+
+        logger.warning(
+            "[discovery] Servicio de IA no disponible: %s",
+            type(exc.__cause__ or exc).__name__,
+        )
+        return MENSAJE_IA_NO_DISPONIBLE
     except Exception as exc:
        # Falló la llamada al LLM (o leer su respuesta): se sigue con el plan vacío, pero queda registrado.
         logger.error("Falló la llamada al LLM del discovery: %s", exc)
