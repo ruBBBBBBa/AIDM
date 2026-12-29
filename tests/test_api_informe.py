@@ -4,6 +4,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 
+from contextlib import nullcontext
+
+
 def test_informe_terminado_no_ejecuta_graph():
     import api
 
@@ -17,6 +20,14 @@ def test_informe_terminado_no_ejecuta_graph():
 
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
         patch.object(api.almacen, "existe_sesion", return_value=True),
         patch.object(
             api.almacen,
@@ -64,6 +75,14 @@ def test_chat_aisla_sesiones_http():
 
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
         patch.object(api.almacen, "existe_sesion", return_value=True),
         patch.object(api.almacen, "ultimo_informe", return_value=None),
         patch.object(api, "run_graph", side_effect=grafo_simulado),
@@ -129,6 +148,14 @@ def test_chat_dos_peticiones_http_simultaneas():
 
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
         patch.object(api.almacen, "existe_sesion", return_value=True),
         patch.object(api.almacen, "ultimo_informe", return_value=None),
         patch.object(api, "run_graph", side_effect=grafo_simulado),
@@ -161,6 +188,14 @@ def test_caso_aislado_por_sesion():
 
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
         patch.object(api.almacen, "existe_sesion", return_value=True),
         patch.object(
             api.almacen,
@@ -206,6 +241,14 @@ def test_informes_independientes_por_sesion():
 
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
         patch.object(api.almacen, "existe_sesion", return_value=True),
         patch.object(
             api,
@@ -255,6 +298,14 @@ def test_estado_independiente_por_sesion():
 
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
         patch.object(api.almacen, "existe_sesion", return_value=True),
         patch.object(
             api.almacen,
@@ -303,6 +354,14 @@ def test_reset_crea_sesion_sin_borrar_anterior():
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
         patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
+        patch.object(
             api.almacen,
             "crear_sesion",
             return_value=sesion_nueva,
@@ -337,6 +396,14 @@ def test_posicionamiento_independiente_por_sesion():
 
     with (
         patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True)
+        ),
+        patch.object(
+            api.almacen, "recuperar_informes_interrumpidos",
+            return_value=0
+        ),
         patch.object(api.almacen, "existe_sesion", return_value=True),
         patch.object(
             api.almacen,

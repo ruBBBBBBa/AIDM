@@ -27,6 +27,8 @@ from datetime import timezone
 
 from datetime import datetime
 from pathlib import Path
+from asyncio import to_thread
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -53,7 +55,17 @@ MENSAJE_ERROR_CHAT = (
     "Inténtalo de nuevo más tarde."
 )
 
-app = FastAPI(title="AIDM Discovery Agent")
+@asynccontextmanager
+async def ciclo_vida(app: FastAPI):
+    if almacen.URL:
+        recuperados = await to_thread(
+            almacen.recuperar_informes_interrumpidos
+        )
+        print(f"[api] Informes interrumpidos recuperados: {recuperados}")
+    yield
+
+
+app = FastAPI(title="AIDM Discovery Agent", lifespan=ciclo_vida)
 COOKIE_SESION = "aidm_sesion"
 
 
@@ -219,11 +231,11 @@ def home():
 
 @app.post("/api/chat")
 def chat(body: ChatIn, request: Request):
-    global informe
     with lock:
-        sesion_id = None
+        if not almacen.URL:
+            return _chat_con_sesion(body, None)
 
-        if almacen.URL:
+        try:
             sesion_id = obtener_sesion(request)
 
             if sesion_id is None:
@@ -232,104 +244,124 @@ def chat(body: ChatIn, request: Request):
                     status_code=409,
                 )
 
-            guardado = _informe_terminado(sesion_id)
-
-            if guardado is not None:
-                return {
-                    "reply": "",
-                    "completed": True,
-                    **guardado,
-                }
-
-        # Fallo 48: con el informe ya hecho, una segunda petición (otra pestaña, o en cola) lo devuelve sin llamar a run_graph.
-        if not almacen.URL and informe is not None:
-            return {"reply": "", "completed": True, **informe}
-
-        with _estado_lock:
-                estado.update(ocupado=True, generando_informe=False, fraccion=0.0, texto="")
-        
-        token_sesion = None
-
-        if almacen.URL:
-            token_sesion = sesion.SESION.set(sesion_id)
-
-        try:
-            raw = run_graph(
-                body.prompt,
-                chat_history=body.history,
-                **_extras_graph(),
-            )
-
-            res = raw if isinstance(raw, dict) else {
-                "assistant_response": str(raw)
-            }
-
-            out = {
-                "reply": res.get("assistant_response", ""),
-                "completed": bool(res.get("completion_reached")),
-            }
-
-            if out["completed"]:
-                cliente = res.get("problem_case", {}).get(
-                    "nombre_del_cliente", {}
-                ).get("value", "")
-
-                cliente = re.sub(r"[^\w-]+", "_", cliente).strip("_") or "cliente"
-
-                informe_nuevo = {
-                    "report_html": _leer_informe(sesion_id),
-                    "filename": f"informe_aidm_{cliente}_{datetime.now():%Y%m%d_%H%M}.html",
-                }
-
-                if almacen.URL:
-                    almacen.guardar_informe_completo(
-                        sesion_id,
-                        informe_nuevo["report_html"],
-                        informe_nuevo["filename"],
+            with almacen.bloqueo_generacion(sesion_id) as adquirido:
+                if not adquirido:
+                    return JSONResponse(
+                        {"error": "Hay una solicitud en curso o un informe pendiente de revisión."},
+                        status_code=409,
                     )
 
-                informe = informe_nuevo
+                return _chat_con_sesion(body, sesion_id)
 
-                with _estado_lock:
-                    estado.update(completado=True, fraccion=1.0)
-
-                out.update(informe_nuevo)
-
-            return out
-
-        except Exception as e:
+        except Exception as exc:
             from gateway import motivo_de_error
 
-            diagnostico = motivo_de_error(e)
-            print("[api] Error durante la solicitud:", diagnostico)
-
-            if almacen.URL and sesion_id:
-                try:
-                    ultimo = almacen.ultimo_informe(sesion_id)
-
-                    if ultimo and ultimo["estado"] in (
-                        "en_cola", "generando"
-                    ):
-                        almacen.marcar_informe(
-                            sesion_id,
-                            "error",
-                            error=diagnostico,
-                        )
-                except Exception as error_bd:
-                    print(
-                        "[api] No se pudo registrar el error:",
-                        type(error_bd).__name__,
-                    )
-
+            print("[api] Error de bloqueo:", motivo_de_error(exc))
             return {"error": MENSAJE_ERROR_CHAT}
 
-        finally:
-            if token_sesion is not None:
-                sesion.SESION.reset(token_sesion)
+
+def _chat_con_sesion(body: ChatIn, sesion_id: str | None):
+    global informe
+
+    if almacen.URL:
+        guardado = _informe_terminado(sesion_id)
+
+        if guardado is not None:
+            return {
+                "reply": "",
+                "completed": True,
+                **guardado,
+            }
+
+    # Fallo 48: con el informe ya hecho, una segunda petición (otra pestaña, o en cola) lo devuelve sin llamar a run_graph.
+    if not almacen.URL and informe is not None:
+        return {"reply": "", "completed": True, **informe}
+
+    with _estado_lock:
+            estado.update(ocupado=True, generando_informe=False, fraccion=0.0, texto="")
+
+    token_sesion = None
+
+    if almacen.URL:
+        token_sesion = sesion.SESION.set(sesion_id)
+
+    try:
+        raw = run_graph(
+            body.prompt,
+            chat_history=body.history,
+            **_extras_graph(),
+        )
+
+        res = raw if isinstance(raw, dict) else {
+            "assistant_response": str(raw)
+        }
+
+        out = {
+            "reply": res.get("assistant_response", ""),
+            "completed": bool(res.get("completion_reached")),
+        }
+
+        if out["completed"]:
+            cliente = res.get("problem_case", {}).get(
+                "nombre_del_cliente", {}
+            ).get("value", "")
+
+            cliente = re.sub(r"[^\w-]+", "_", cliente).strip("_") or "cliente"
+
+            informe_nuevo = {
+                "report_html": _leer_informe(sesion_id),
+                "filename": f"informe_aidm_{cliente}_{datetime.now():%Y%m%d_%H%M}.html",
+            }
+
+            if almacen.URL:
+                almacen.guardar_informe_completo(
+                    sesion_id,
+                    informe_nuevo["report_html"],
+                    informe_nuevo["filename"],
+                )
+
+            informe = informe_nuevo
 
             with _estado_lock:
-                estado["ocupado"] = False
-                estado["generando_informe"] = False
+                estado.update(completado=True, fraccion=1.0)
+
+            out.update(informe_nuevo)
+
+        return out
+
+    except Exception as e:
+        from gateway import motivo_de_error
+
+        diagnostico = motivo_de_error(e)
+        print("[api] Error durante la solicitud:", diagnostico)
+
+        if almacen.URL and sesion_id:
+            try:
+                ultimo = almacen.ultimo_informe(sesion_id)
+
+                if ultimo and ultimo["estado"] in (
+                    "en_cola", "generando"
+                ):
+                    almacen.marcar_informe(
+                        sesion_id,
+                        "error",
+                        error=diagnostico,
+                    )
+            except Exception as error_bd:
+                print(
+                    "[api] No se pudo registrar el error:",
+                    type(error_bd).__name__,
+                )
+
+        return {"error": MENSAJE_ERROR_CHAT}
+
+    finally:
+        if token_sesion is not None:
+            sesion.SESION.reset(token_sesion)
+
+        with _estado_lock:
+            estado["ocupado"] = False
+            estado["generando_informe"] = False
 
 
 

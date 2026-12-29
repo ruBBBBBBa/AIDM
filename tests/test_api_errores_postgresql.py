@@ -223,3 +223,48 @@ def test_error_guardado_final(sesiones_prueba):
     assert not estado["ocupado"]
     assert not estado["completado"]
     assert informe["html"] == html
+
+
+
+def test_recuperacion_arranque_api(sesiones_prueba):
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+
+    import api
+    import almacen
+
+    activa = almacen.crear_sesion()
+    abandonada = almacen.crear_sesion()
+
+    try:
+        with almacen.bloqueo_generacion(abandonada) as adquirido:
+            assert adquirido
+            almacen.empezar_informe(abandonada)
+            almacen.marcar_informe(abandonada, "generando")
+
+        with almacen.bloqueo_generacion(activa) as adquirido:
+            assert adquirido
+            almacen.empezar_informe(activa)
+            almacen.marcar_informe(activa, "generando")
+
+            with TestClient(api.app) as cliente:
+                assert almacen.ultimo_informe(abandonada)["estado"] == "error"
+                assert almacen.ultimo_informe(activa)["estado"] == "generando"
+
+                cliente.cookies.set(api.COOKIE_SESION, activa)
+
+                with patch.object(api, "run_graph") as grafo:
+                    respuesta = cliente.post(
+                        "/api/chat",
+                        json={"prompt": "Prueba", "history": []},
+                    )
+
+                    assert respuesta.status_code == 409
+                    grafo.assert_not_called()
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id IN (%s, %s)",
+                (activa, abandonada),
+            )

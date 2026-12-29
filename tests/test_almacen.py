@@ -581,3 +581,115 @@ def test_metricas_segundos_espera():
                 "DELETE FROM sesiones WHERE id = %s",
                 (sesion_id,),
             )
+
+
+def test_recuperacion_informes_interrumpidos():
+    if not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL:
+        pytest.skip("PostgreSQL de pruebas no configurado")
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    activa = almacen.crear_sesion()
+    abandonada = almacen.crear_sesion()
+    antigua = almacen.crear_sesion()
+    completada = almacen.crear_sesion()
+
+    try:
+        almacen.empezar_informe(antigua)
+        almacen.marcar_informe(antigua, "generando")
+
+        with almacen.bloqueo_generacion(completada) as adquirido:
+            assert adquirido
+            almacen.empezar_informe(completada)
+            almacen.marcar_informe(completada, "hecho")
+
+        with almacen.bloqueo_generacion(abandonada) as adquirido:
+            assert adquirido
+            informe_id = almacen.empezar_informe(abandonada)
+            almacen.marcar_informe(abandonada, "generando")
+
+            almacen.registrar_llamada(
+                sesion=abandonada,
+                informe_id=informe_id,
+                tarea="test_recuperacion",
+                modelo="modelo-prueba",
+                tokens_entrada=100,
+            )
+
+        with almacen.bloqueo_generacion(activa) as adquirido:
+            assert adquirido
+            almacen.empezar_informe(activa)
+            almacen.marcar_informe(activa, "generando")
+
+            with almacen.bloqueo_generacion(activa) as segundo:
+                assert not segundo
+
+            almacen.recuperar_informes_interrumpidos()
+
+            assert almacen.ultimo_informe(activa)["estado"] == "generando"
+
+            informe = almacen.ultimo_informe(abandonada)
+            assert informe["estado"] == "error"
+            assert informe["error"] == "GeneracionInterrumpida"
+            assert informe["terminado"] is not None
+
+            assert almacen.ultimo_informe(antigua)["estado"] == "generando"
+
+            with almacen.bloqueo_generacion(antigua) as adquirido:
+                assert not adquirido
+            assert almacen.ultimo_informe(completada)["estado"] == "hecho"
+
+            with almacen._conexion() as con:
+                assert con.execute(
+                    "SELECT COUNT(*) FROM llamadas WHERE informe_id = %s",
+                    (informe_id,),
+                ).fetchone()[0] == 1
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id IN (%s, %s, %s, %s)",
+                (activa, abandonada, antigua, completada),
+            )
+
+
+def test_reintento_informe_interrumpido():
+    if not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL:
+        pytest.skip("PostgreSQL de pruebas no configurado")
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    sesion_id = almacen.crear_sesion()
+
+    try:
+        with pytest.raises(RuntimeError, match="Interrupcion simulada"):
+            with almacen.bloqueo_generacion(sesion_id) as adquirido:
+                assert adquirido
+                anterior = almacen.empezar_informe(sesion_id)
+                almacen.marcar_informe(sesion_id, "generando")
+                raise RuntimeError("Interrupcion simulada")
+
+        assert almacen.ultimo_informe(sesion_id)["estado"] == "generando"
+
+        with almacen.bloqueo_generacion(sesion_id) as adquirido:
+            assert adquirido
+            assert almacen.ultimo_informe(sesion_id)["estado"] == "error"
+
+            nuevo = almacen.empezar_informe(sesion_id)
+            assert nuevo != anterior
+            almacen.marcar_informe(sesion_id, "hecho")
+
+        assert almacen.ultimo_informe(sesion_id)["estado"] == "hecho"
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id = %s",
+                (sesion_id,),
+            )

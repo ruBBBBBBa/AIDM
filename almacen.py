@@ -6,6 +6,8 @@ import os
 import threading
 import uuid
 from datetime import date
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
@@ -34,6 +36,107 @@ def _conexion():
                 )
 
     return _pool.connection()
+
+
+_SESION_CON_BLOQUEO: ContextVar[str | None] = ContextVar(
+    "aidm_sesion_con_bloqueo", default=None
+)
+
+_CLAVE_BLOQUEO = "hashtextextended(%s::uuid::text, 70)"
+
+
+def _recuperar_protegidos(con, sesion):
+    """Marca como interrumpidos los informes protegidos de una sesion."""
+    resultado = con.execute(
+        """
+        UPDATE informes
+        SET estado = 'error',
+            error = 'GeneracionInterrumpida',
+            terminado = now()
+        WHERE sesion_id = %s
+          AND recuperacion_protegida
+          AND estado IN ('en_cola', 'generando')
+        """,
+        (sesion,),
+    )
+    return resultado.rowcount
+
+
+@contextmanager
+def bloqueo_generacion(sesion: str):
+    """Mantiene un bloqueo PostgreSQL durante la solicitud."""
+    if not URL:
+        yield True
+        return
+
+    from psycopg import connect
+
+    sesion = str(uuid.UUID(str(sesion)))
+
+    with connect(URL, autocommit=True, connect_timeout=5) as con:
+        adquirido = con.execute(
+            f"SELECT pg_try_advisory_lock({_CLAVE_BLOQUEO})",
+            (sesion,),
+        ).fetchone()[0]
+
+        if not adquirido:
+            yield False
+            return
+
+        token = _SESION_CON_BLOQUEO.set(sesion)
+
+        try:
+            _recuperar_protegidos(con, sesion)
+
+            antiguo = con.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM informes
+                    WHERE sesion_id = %s
+                      AND NOT recuperacion_protegida
+                      AND estado IN ('en_cola', 'generando')
+                )
+                """,
+                (sesion,),
+            ).fetchone()[0]
+
+            if antiguo:
+                yield False
+                return
+
+            yield True
+        finally:
+            _SESION_CON_BLOQUEO.reset(token)
+
+
+def recuperar_informes_interrumpidos() -> int:
+    """Recupera solo informes protegidos cuya sesion no este bloqueada."""
+    if not URL:
+        return 0
+
+    with _conexion() as con:
+        sesiones = con.execute(
+            """
+            SELECT DISTINCT sesion_id
+            FROM informes
+            WHERE recuperacion_protegida
+              AND estado IN ('en_cola', 'generando')
+            """
+        ).fetchall()
+
+    recuperados = 0
+
+    for (sesion,) in sesiones:
+        with _conexion() as con:
+            adquirido = con.execute(
+                f"SELECT pg_try_advisory_xact_lock({_CLAVE_BLOQUEO})",
+                (sesion,),
+            ).fetchone()[0]
+
+            if adquirido:
+                recuperados += _recuperar_protegidos(con, sesion)
+
+    return recuperados
 
 
 def leer_caso(sesion: str | None) -> dict:
@@ -187,11 +290,15 @@ def empezar_informe(sesion: str) -> str | None:
     with _conexion() as con:
         fila = con.execute(
             """
-            INSERT INTO informes (sesion_id, estado)
-            VALUES (%s, 'en_cola')
+            INSERT INTO informes
+                (sesion_id, estado, recuperacion_protegida)
+            VALUES (%s, 'en_cola', %s)
             RETURNING id
             """,
-            (sesion,),
+            (
+                sesion,
+                _SESION_CON_BLOQUEO.get() == str(uuid.UUID(str(sesion))),
+            ),
         ).fetchone()
 
     return str(fila[0])
