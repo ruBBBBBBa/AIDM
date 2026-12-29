@@ -1,62 +1,96 @@
-"""Fallo 94: la barra de progreso del informe en Streamlit.
-
-Cada paso que termina llama a avanzar(). Las 7 fases del roadmap y las crews de costes van en hilos, y Streamlit solo
-deja pintar desde el hilo de la sesión: un hilo cualquiera solo anota el avance, y lo pinta el hilo que empezó la
-barra (el de la sesión), al acabar cada paso del grafo o mientras espera a los hilos con esperar().
-
-Fuera de Streamlit (tests, scripts) no hay función de pintar y todo esto no hace nada.
-"""
-import threading
+﻿import threading
+from contextvars import ContextVar
 from concurrent.futures import FIRST_COMPLETED, wait
 
-_bloqueo = threading.Lock()
-_estado = {"pintar": None, "hilo": None, "total": 1, "hechos": 0, "texto": "", "pintado": None}
+
+class _EstadoProgreso:
+    def __init__(self, pintar, total, texto):
+        self.bloqueo = threading.Lock()
+        self.pintar = pintar
+        self.hilo = threading.get_ident()
+        self.total = max(total, 1)
+        self.hechos = 0
+        self.texto = texto
+        self.pintado = None
+
+
+_estado = ContextVar("aidm_progreso", default=None)
 
 
 def empezar(pintar, total: int, texto: str = "Preparando el informe…") -> None:
-    """La barra empieza en 0 con `total` pasos. `pintar(fraccion, texto)` solo se llama desde este hilo."""
-    with _bloqueo:
-        _estado.update(pintar=pintar, hilo=threading.get_ident(), total=max(total, 1), hechos=0, texto=texto,
-                       pintado=None)
+    """Crea un estado de progreso independiente para la ejecucion."""
+    _estado.set(_EstadoProgreso(pintar, total, texto))
 
 
 def terminar() -> None:
-    with _bloqueo:
-        _estado.update(pintar=None, hilo=None, pintado=None)
+    estado = _estado.get()
+
+    if estado is not None:
+        with estado.bloqueo:
+            estado.pintar = None
+            estado.hilo = None
+            estado.pintado = None
+
+    _estado.set(None)
 
 
 def avanzar(hecho: str) -> None:
-    """Un paso más, desde cualquier hilo. Si es el hilo de la sesión, se pinta ya; si no, al pintar el siguiente."""
-    with _bloqueo:
-        if _estado["pintar"] is None:
+    """Registra el avance desde el contexto de la ejecucion activa."""
+    estado = _estado.get()
+
+    if estado is None:
+        return
+
+    with estado.bloqueo:
+        if estado.pintar is None:
             return
-        _estado["hechos"] = min(_estado["hechos"] + 1, _estado["total"])
-        _estado["texto"] = f"{hecho} · {_estado['hechos']} de {_estado['total']} pasos"
+
+        estado.hechos = min(estado.hechos + 1, estado.total)
+        estado.texto = (
+            f"{hecho} · {estado.hechos} de {estado.total} pasos"
+        )
+
     pintar_pendiente()
 
 
 def pintar_pendiente() -> None:
-    """Pinta lo que han anotado los hilos, si hay algo nuevo. Desde otro hilo que no sea el de la sesión no hace nada."""
-    with _bloqueo:
-        pintar = _estado["pintar"]
-        if pintar is None or threading.get_ident() != _estado["hilo"]:
+    """Solo el hilo propietario puede pintar el progreso."""
+    estado = _estado.get()
+
+    if estado is None:
+        return
+
+    with estado.bloqueo:
+        pintar = estado.pintar
+
+        if pintar is None or threading.get_ident() != estado.hilo:
             return
-        ahora = (_estado["hechos"], _estado["texto"])
-        if ahora == _estado["pintado"]:
+
+        ahora = (estado.hechos, estado.texto)
+
+        if ahora == estado.pintado:
             return
-        _estado["pintado"] = ahora
-        fraccion = _estado["hechos"] / _estado["total"]
+
+        estado.pintado = ahora
+        fraccion = estado.hechos / estado.total
+
     try:
         pintar(fraccion, ahora[1])
     except Exception:
-        pass  # la barra es informativa: si falla, el informe sigue
+        pass
 
 
 def esperar(futuros, cada: float = 0.5) -> None:
-    """Espera a que acaben los hilos pintando su avance, y luego devuelve sus resultados (o su excepción)."""
+    """Espera a los hilos y actualiza el progreso de su ejecucion."""
     pendientes = set(futuros)
+
     while pendientes:
-        _, pendientes = wait(pendientes, timeout=cada, return_when=FIRST_COMPLETED)
+        _, pendientes = wait(
+            pendientes,
+            timeout=cada,
+            return_when=FIRST_COMPLETED,
+        )
         pintar_pendiente()
+
     for futuro in futuros:
         futuro.result()
