@@ -79,7 +79,9 @@ def test_error_generacion_aislado(sesiones_prueba):
         almacen.empezar_informe(a)
         almacen.marcar_informe(a, "generando")
 
-        raise RuntimeError("Fallo simulado del agente")
+        error = RuntimeError("Fallo simulado: CLIENTE_PRUEBA_CONFIDENCIAL")
+        error.status_code = 429
+        raise error
 
     with patch.object(
         api, "run_graph", side_effect=grafo_con_error
@@ -93,9 +95,12 @@ def test_error_generacion_aislado(sesiones_prueba):
     estado_a = cliente_a.get("/api/estado").json()
     informe_b = cliente_b.get("/api/informe").json()
 
-    assert respuesta.json()["error"] == "Fallo simulado del agente"
+    assert respuesta.json()["error"] == api.MENSAJE_ERROR_CHAT
+    assert "CLIENTE_PRUEBA_CONFIDENCIAL" not in respuesta.text
+    assert "429" not in respuesta.json()["error"]
     assert informe_a["estado"] == "error"
-    assert informe_a["error"] == "Fallo simulado del agente"
+    assert informe_a["error"] == "RuntimeError 429"
+    assert "CLIENTE_PRUEBA_CONFIDENCIAL" not in informe_a["error"]
     assert informe_a["terminado"] is not None
     assert not estado_a["ocupado"]
     assert not estado_a["completado"]
@@ -211,7 +216,8 @@ def test_error_guardado_final(sesiones_prueba):
     informe = almacen.ultimo_informe(a)
     estado = cliente.get("/api/estado").json()
 
-    assert respuesta.json()["error"] == "Fallo simulado de guardado"
+    assert respuesta.json()["error"] == api.MENSAJE_ERROR_CHAT
+    assert informe["error"] == "RuntimeError"
     assert informe["estado"] == "error"
     assert informe["terminado"] is not None
     assert not estado["ocupado"]

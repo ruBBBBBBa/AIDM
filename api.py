@@ -48,6 +48,11 @@ from uuid import UUID
 DATA = Path("data_structures")
 REPORT_PATH = INFORME_GENERADO  # fallo 116: el informe de la ejecución, no la plantilla
 
+MENSAJE_ERROR_CHAT = (
+    "No se ha podido completar la solicitud en este momento. "
+    "Inténtalo de nuevo más tarde."
+)
+
 app = FastAPI(title="AIDM Discovery Agent")
 COOKIE_SESION = "aidm_sesion"
 
@@ -293,6 +298,11 @@ def chat(body: ChatIn, request: Request):
             return out
 
         except Exception as e:
+            from gateway import motivo_de_error
+
+            diagnostico = motivo_de_error(e)
+            print("[api] Error durante la solicitud:", diagnostico)
+
             if almacen.URL and sesion_id:
                 try:
                     ultimo = almacen.ultimo_informe(sesion_id)
@@ -303,7 +313,7 @@ def chat(body: ChatIn, request: Request):
                         almacen.marcar_informe(
                             sesion_id,
                             "error",
-                            error=str(e),
+                            error=diagnostico,
                         )
                 except Exception as error_bd:
                     print(
@@ -311,7 +321,7 @@ def chat(body: ChatIn, request: Request):
                         type(error_bd).__name__,
                     )
 
-            return {"error": str(e)}
+            return {"error": MENSAJE_ERROR_CHAT}
 
         finally:
             if token_sesion is not None:

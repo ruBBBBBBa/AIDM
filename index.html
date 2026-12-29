@@ -1050,13 +1050,21 @@ async function send(text) {
   try {
     const r = await fetch("/api/chat", { method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({ prompt:text, history:messages }) });
     const data = await r.json();
-    if (!r.ok || data.error) throw new Error(data.error || data.detail || "Error " + r.status);
+    if (!r.ok || data.error) {
+      const mensaje = typeof data.error === "string"
+        ? data.error
+        : r.status === 409 && typeof data.detail === "string"
+          ? data.detail
+          : "No se ha podido completar la solicitud. Inténtalo de nuevo más tarde.";
+      addMsg("error", mensaje);
+      return;
+    }
     if (data.completed) {
       await refreshCaso();
       mostrarFinal(data.report_html, data.filename);
     } else { messages.push({ role:"assistant", content:data.reply }); addMsg("assistant", data.reply, Math.round((Date.now() - t0) / 1000)); }
   } catch (e) {
-    addMsg("error", "No se pudo ejecutar el agente. Revisa el modelo y las claves en .env. Detalle: " + e.message);
+    addMsg("error", "No se ha podido completar la comunicación con AIDM. Inténtalo de nuevo más tarde.");
   } finally { setBusy(false); await refreshCaso(); $("input").focus(); }
 }
 
