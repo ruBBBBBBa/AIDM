@@ -496,6 +496,9 @@ def completar(model: str, messages: list[dict], **kwargs):
 _bloqueo = threading.Lock()
 _archivo: Path | None = None  # uno por arranque del programa, al grabar la primera llamada
 _consumo: dict[str, dict[str, int]] = {}  # llamadas y tokens de cada modelo que ha respondido, desde el último resumen
+_consumo_sesiones: dict[str, dict[str, dict[str, int]]] = {}
+MAX_SESIONES_CONSUMO = 1024
+
 
 def _miles(n) -> str:
     return f"{int(n or 0):,}".replace(",", ".")
@@ -874,8 +877,24 @@ class _FiltroDeLiteLLM(logging.Filter):
 def _sumar(modelo_usado: str, entrada, salida) -> None:
     """Suma la llamada al modelo que de verdad ha respondido: si fue una reserva, el de «→ reserva X»."""
     modelo = modelo_usado.rpartition(" → reserva ")[2]
+    import sesion
+
+    sesion_id = sesion.actual()
+
     with _bloqueo:
-        cuenta = _consumo.setdefault(modelo, {"llamadas": 0, "entrada": 0, "salida": 0})
+        if sesion_id:
+            clave = str(sesion_id)
+            acumulado = _consumo_sesiones.pop(clave, {})
+            _consumo_sesiones[clave] = acumulado
+
+            while len(_consumo_sesiones) > MAX_SESIONES_CONSUMO:
+                _consumo_sesiones.pop(next(iter(_consumo_sesiones)))
+        else:
+            acumulado = _consumo
+
+        cuenta = acumulado.setdefault(
+            modelo, {"llamadas": 0, "entrada": 0, "salida": 0}
+        )
         cuenta["llamadas"] += 1
         cuenta["entrada"] += int(entrada or 0)
         cuenta["salida"] += int(salida or 0)
@@ -934,10 +953,27 @@ def resumen_consumo(reiniciar: bool = True) -> None:
     pagando por tokens («precios:» del yaml), lo mismo con cada modelo de pago de «candidatos:» y qué parte de los
     cupos gratuitos del día se ha usado («cupos:»). Lo llama run_graph() al acabar el informe; con `reiniciar`, la
     cuenta vuelve a cero para la siguiente ejecución. Cuenta desde el resumen anterior: incluye el discovery."""
+    import sesion
+
+    sesion_id = sesion.actual()
+
     with _bloqueo:
-        consumo = {modelo: dict(cuenta) for modelo, cuenta in _consumo.items()}
+        if sesion_id:
+            clave = str(sesion_id)
+            acumulado = _consumo_sesiones.get(clave, {})
+        else:
+            acumulado = _consumo
+
+        consumo = {
+            modelo: dict(cuenta)
+            for modelo, cuenta in acumulado.items()
+        }
+
         if reiniciar:
-            _consumo.clear()
+            if sesion_id:
+                _consumo_sesiones.pop(clave, None)
+            else:
+                _consumo.clear()
     if not consumo:
         return
     config = _config()
