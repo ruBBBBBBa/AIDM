@@ -109,7 +109,7 @@ assert barra[0] == (0.0, "Eligiendo la plataforma…"), barra
 assert barra[1] == (1 / graph.PASOS_DEL_INFORME, f"Plataforma elegida · 1 de {graph.PASOS_DEL_INFORME} pasos"), barra
 assert barra[2][1] == f"Estructura de la solución · 2 de {graph.PASOS_DEL_INFORME} pasos", barra
 import progreso
-assert progreso._estado["pintar"] is None, "al acabar, el grafo no se queda con la barra"
+assert progreso._estado.get() is None, "al acabar, el grafo no se queda con la barra"
 print("OK 2b: la barra sale en 0 al empezar el informe y avanza con la plataforma y la estructura")
 
 # 3) En la interfaz: mientras trabaja, la caja de mensajes está desactivada y el aviso sale en el chat
