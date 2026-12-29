@@ -277,7 +277,8 @@ def _chat_con_sesion(body: ChatIn, sesion_id: str | None):
     if not almacen.URL and informe is not None:
         return {"reply": "", "completed": True, **informe}
 
-    with _estado_lock:
+    if not almacen.URL:
+        with _estado_lock:
             estado.update(ocupado=True, generando_informe=False, fraccion=0.0, texto="")
 
     token_sesion = None
@@ -320,10 +321,11 @@ def _chat_con_sesion(body: ChatIn, sesion_id: str | None):
                     informe_nuevo["filename"],
                 )
 
-            informe = informe_nuevo
+            else:
+                informe = informe_nuevo
 
-            with _estado_lock:
-                estado.update(completado=True, fraccion=1.0)
+                with _estado_lock:
+                    estado.update(completado=True, fraccion=1.0)
 
             out.update(informe_nuevo)
 
@@ -359,9 +361,10 @@ def _chat_con_sesion(body: ChatIn, sesion_id: str | None):
         if token_sesion is not None:
             sesion.SESION.reset(token_sesion)
 
-        with _estado_lock:
-            estado["ocupado"] = False
-            estado["generando_informe"] = False
+        if not almacen.URL:
+            with _estado_lock:
+                estado["ocupado"] = False
+                estado["generando_informe"] = False
 
 
 

@@ -427,3 +427,85 @@ def test_posicionamiento_independiente_por_sesion():
     assert respuesta_b.json() == posicionamientos[sesion_b]
 
     assert respuesta_a.json() != respuesta_b.json()
+
+
+
+def test_postgresql_no_modifica_estado_local(monkeypatch):
+    from copy import deepcopy
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    from fastapi.testclient import TestClient
+    import api
+
+    estado_local = {
+        "ocupado": False,
+        "generando_informe": False,
+        "fraccion": 0.25,
+        "texto": "Estado local",
+        "avisos": [],
+        "completado": False,
+    }
+
+    informe_local = {
+        "report_html": "<html>Informe local</html>",
+        "filename": "local.html",
+    }
+
+    original_estado = deepcopy(estado_local)
+    original_informe = deepcopy(informe_local)
+
+    monkeypatch.setattr(api, "estado", estado_local)
+    monkeypatch.setattr(api, "informe", informe_local)
+
+    sesion_id = str(uuid4())
+    html = "<html>Informe PostgreSQL</html>"
+
+    with (
+        patch.object(api.almacen, "URL", "postgresql://simulado"),
+        patch.object(api.almacen, "existe_sesion", return_value=True),
+        patch.object(api.almacen, "ultimo_informe", return_value=None),
+        patch.object(
+            api.almacen, "bloqueo_generacion",
+            side_effect=lambda sesion: nullcontext(True),
+        ),
+        patch.object(api, "_leer_informe", return_value=html),
+        patch.object(api.almacen, "guardar_informe_completo") as guardar,
+        patch.object(api, "run_graph") as grafo,
+    ):
+        cliente = TestClient(api.app)
+        cliente.cookies.set(api.COOKIE_SESION, sesion_id)
+
+        grafo.return_value = {
+            "completion_reached": True,
+            "assistant_response": "Informe terminado",
+            "problem_case": {
+                "nombre_del_cliente": {"value": "Cliente PostgreSQL"}
+            },
+        }
+
+        respuesta = cliente.post(
+            "/api/chat", json={"prompt": "Prueba", "history": []}
+        )
+
+        assert respuesta.status_code == 200
+        assert respuesta.json()["completed"]
+        assert respuesta.json()["report_html"] == html
+
+        guardar.assert_called_once_with(
+            sesion_id, html, respuesta.json()["filename"]
+        )
+
+        assert api.estado == original_estado
+        assert api.informe == original_informe
+
+        grafo.side_effect = RuntimeError("Fallo simulado")
+
+        respuesta = cliente.post(
+            "/api/chat", json={"prompt": "Otra prueba", "history": []}
+        )
+
+        assert respuesta.json()["error"] == api.MENSAJE_ERROR_CHAT
+        assert api.estado == original_estado
+        assert api.informe == original_informe
