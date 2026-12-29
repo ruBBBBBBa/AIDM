@@ -693,3 +693,64 @@ def test_reintento_informe_interrumpido():
                 "DELETE FROM sesiones WHERE id = %s",
                 (sesion_id,),
             )
+
+
+
+def test_posicionamiento_informe_exacto():
+    if not os.getenv("AIDM_DB_URL_TEST") or not almacen.URL:
+        pytest.skip("PostgreSQL de pruebas no configurado")
+
+    with almacen._conexion() as con:
+        assert con.execute(
+            "SELECT current_database()"
+        ).fetchone()[0] == "aidm_test"
+
+    a = almacen.crear_sesion()
+    b = almacen.crear_sesion()
+    datos = {"area": "Analitica", "competidores": []}
+
+    try:
+        anterior = almacen.empezar_informe(a)
+        almacen.marcar_informe(a, "error")
+
+        nuevo = almacen.empezar_informe(a)
+        almacen.marcar_informe(a, "generando")
+
+        otro = almacen.empezar_informe(b)
+
+        assert not almacen.guardar_posicionamiento(
+            a, datos, informe_id=anterior
+        )
+
+        assert not almacen.guardar_posicionamiento(
+            a, datos, informe_id=otro
+        )
+
+        assert almacen.leer_posicionamiento(a) is None
+        assert almacen.leer_posicionamiento(b) is None
+
+        assert almacen.guardar_posicionamiento(
+            a, datos, informe_id=nuevo
+        )
+
+        assert almacen.leer_posicionamiento(a) == datos
+        assert almacen.leer_posicionamiento(b) is None
+
+        almacen.marcar_informe(a, "hecho")
+        siguiente = almacen.empezar_informe(a)
+
+        assert almacen.guardar_posicionamiento(
+            a, datos, informe_id=nuevo
+        )
+
+        assert almacen.ultimo_informe(a)["id"] == siguiente or (
+            str(almacen.ultimo_informe(a)["id"]) == siguiente
+        )
+        assert almacen.leer_posicionamiento(a) is None
+
+    finally:
+        with almacen._conexion() as con:
+            con.execute(
+                "DELETE FROM sesiones WHERE id IN (%s, %s)",
+                (a, b),
+            )

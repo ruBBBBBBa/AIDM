@@ -477,26 +477,29 @@ def aviso_informe(sesion: str, texto: str) -> None:
 
 
 
-def guardar_posicionamiento(sesion: str, datos: dict) -> None:
-    """Guarda el posicionamiento del último informe."""
+def guardar_posicionamiento(
+    sesion: str,
+    datos: dict,
+    *,
+    informe_id: str,
+) -> bool:
+    """Guarda el posicionamiento en su informe exacto."""
     if not URL:
-        return
+        return False
 
     with _conexion() as con:
-        con.execute(
+        resultado = con.execute(
             """
             UPDATE informes
             SET posicionamiento = %s
-            WHERE id = (
-                SELECT id
-                FROM informes
-                WHERE sesion_id = %s
-                ORDER BY empezado DESC, id DESC
-                LIMIT 1
-            )
+            WHERE sesion_id = %s
+              AND id = %s
+              AND estado <> 'error'
             """,
-            (Jsonb(datos), sesion),
+            (Jsonb(datos), sesion, informe_id),
         )
+
+    return resultado.rowcount == 1
 
 
 def leer_posicionamiento(sesion: str) -> dict | None:

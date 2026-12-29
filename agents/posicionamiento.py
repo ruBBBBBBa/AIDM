@@ -243,7 +243,19 @@ def trabajar(problem_case: dict, mio: int, ruta: Path | None = None) -> dict | N
                     )
                     return None
 
-                almacen.guardar_posicionamiento(sesion_id, datos)
+                informe_id = sesion.informe_actual()
+
+                if not informe_id:
+                    logger.warning("[posicionamiento] Sin informe activo")
+                    return None
+
+                if not almacen.guardar_posicionamiento(
+                    sesion_id, datos, informe_id=informe_id
+                ):
+                    logger.warning(
+                        "[posicionamiento] Informe no disponible: no se guarda"
+                    )
+                    return None
 
             else:
                 # Comportamiento original en modo archivos.
@@ -280,7 +292,12 @@ def lanzar(problem_case: dict, ruta: Path | None = None) -> None:
         with _cerrojo:
             sesion_id = sesion.actual()
 
-            if almacen.URL and sesion_id:
+            if almacen.URL:
+                if not sesion_id or not sesion.informe_actual():
+                    logger.warning(
+                        "[posicionamiento] Sin sesion o informe activo"
+                    )
+                    return
                 # Cada sesión controla sus propias ejecuciones.
                 _actual_por_sesion[sesion_id] = (
                 _actual_por_sesion.get(sesion_id, 0) + 1
