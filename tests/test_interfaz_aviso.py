@@ -88,7 +88,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     graph.run_graph("Ya está todo", [], avisar=lambda t: orden.append(f"chat: {t}"))
 assert orden == ["discovery", "plataforma", "chat: Antes de preparar el informe…", "estructura", "propuesta",
                  "roadmap"], orden
-assert graph._avisar is None, "al acabar, el grafo no se queda con la función del chat"
+assert graph._avisar.get() is None, "al acabar, el grafo no se queda con la función del chat"
 orden.clear()
 
 

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
@@ -51,7 +52,7 @@ def discovery_node(state: AgentState) -> AgentState:
     }
 
 # Fallo 72: run_graph() pone aquí la función de la interfaz que escribe en el chat (None fuera de Streamlit)
-_avisar = None
+_avisar = ContextVar("aidm_avisar", default=None)
 
 
 def plataforma_node(state: AgentState) -> AgentState:
@@ -95,9 +96,10 @@ def plataforma_node(state: AgentState) -> AgentState:
 
         mensaje = (problem_case.get(PLATAFORMA_OBJETIVO) or {}).get("mensaje")
 
-        if _avisar and mensaje:
+        avisar = _avisar.get()
+        if avisar and mensaje:
             try:
-                _avisar(mensaje)
+                avisar(mensaje)
             except Exception as exc:
                 print(f"[plataforma] No se pudo escribir el mensaje en el chat: {type(exc).__name__}: {exc}")
 
@@ -221,24 +223,23 @@ aidm_graph = build_graph()
 def run_graph(user_prompt: str, chat_history: list[dict[str, str]] | None = None, avisar=None,
               pintar_progreso=None) -> dict:
     """avisar (fallo 72): función que recibe un texto y lo escribe en el chat mientras sigue el grafo."""
-    global _avisar
-    _avisar = avisar
-    initial_state: AgentState = {
-        "user_prompt": user_prompt,
-        "chat_history": chat_history or [],
-        "assistant_response": "",
-        "problem_case": load_problem_case(),
-        "completion_reached": False,
-        "roadmap": "",
-        "informe_id": None,
-    }
-    # Fallo 94: pintar_progreso(fraccion, texto) pinta la barra; solo se llama desde este hilo (el de la sesión)
-    if pintar_progreso:
-        progreso.empezar(pintar_progreso, PASOS_DEL_INFORME, "Eligiendo la plataforma…")
+    token_avisar = _avisar.set(avisar)
     try:
+        initial_state: AgentState = {
+            "user_prompt": user_prompt,
+            "chat_history": chat_history or [],
+            "assistant_response": "",
+            "problem_case": load_problem_case(),
+            "completion_reached": False,
+            "roadmap": "",
+            "informe_id": None,
+        }
+        # Fallo 94: pintar_progreso(fraccion, texto) pinta la barra; solo se llama desde este hilo (el de la sesión)
+        if pintar_progreso:
+            progreso.empezar(pintar_progreso, PASOS_DEL_INFORME, "Eligiendo la plataforma…")
         resultado = aidm_graph.invoke(initial_state)
     finally:
-        _avisar = None
+        _avisar.reset(token_avisar)
         progreso.terminar()
     if resultado.get("completion_reached"):
         gateway.resumen_consumo()  # lo que ha gastado la ejecución, al acabar el informe
