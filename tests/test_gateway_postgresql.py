@@ -5,6 +5,46 @@ import uuid
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def aislar_gateway(monkeypatch, tmp_path):
+    """Aisla cuotas y evita llamadas reales durante las pruebas."""
+    import gateway
+
+    monkeypatch.setattr(
+        gateway, "CUPOS_PATH", tmp_path / "cupos_gemini.json"
+    )
+    monkeypatch.setattr(
+        gateway, "CUPOS_CLOUDFLARE_PATH",
+        tmp_path / "cupo_cloudflare.json"
+    )
+    monkeypatch.setattr(gateway, "_dia_cloudflare_agotado", None)
+    monkeypatch.setattr(gateway, "_saltados", {})
+    monkeypatch.setattr(gateway, "_apartados", {})
+    monkeypatch.setattr(gateway, "_avisados_agotados", set())
+
+    original_sync = gateway._completion_registrada.original
+    original_async = gateway._acompletion_con_turno.original
+
+    def llamada_sync(*args, **kwargs):
+        assert kwargs.get("mock_response") is not None, (
+            "Llamada real a IA no permitida durante las pruebas"
+        )
+        return original_sync(*args, **kwargs)
+
+    async def llamada_async(*args, **kwargs):
+        assert kwargs.get("mock_response") is not None, (
+            "Llamada real a IA no permitida durante las pruebas"
+        )
+        return await original_async(*args, **kwargs)
+
+    monkeypatch.setattr(
+        gateway._completion_registrada, "original", llamada_sync
+    )
+    monkeypatch.setattr(
+        gateway._acompletion_con_turno, "original", llamada_async
+    )
+
+
 def test_gateway_registra_sesion_postgresql():
     if not os.getenv("AIDM_DB_URL_TEST"):
         pytest.skip("PostgreSQL de pruebas no configurado")
